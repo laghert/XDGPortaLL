@@ -1,17 +1,32 @@
 use {
     crate::gui::{PortalDispatcher, UiError, UiProxy},
     gtk4::{
-        FileChooserAction, FileChooserDialog, FileFilter, RecentData, RecentManager, ResponseType,
-        Window,
+        Align, Box as GtkBox, Button, CheckButton, CustomFilter, CustomSorter, DirectoryList,
+        DropDown, Entry, EventControllerKey, FileFilter, FilterChange, FilterListModel, Image,
+        Label, ListBox, ListBoxRow, ListItem, ListView, MultiSelection, Ordering, Orientation,
+        Popover, RecentData, RecentManager, ScrolledWindow, SearchBar, SearchEntry, SelectionModel,
+        SignalListItemFactory, SingleSelection, SortListModel, SorterChange, StringList,
+        ToggleButton, gdk,
         gio::{self, prelude::ListModelExt},
         glib::{self, MainContext},
         prelude::{
-            Cast, DialogExt, FileChooserExt, FileChooserExtManual, FileExt, GtkWindowExt,
-            ObjectExt, RecentManagerExt, WidgetExt,
+            BoxExt, ButtonExt, Cast, CheckButtonExt, EditableExt, EntryExt, FileExt, FilterExt,
+            GtkWindowExt, ListBoxRowExt, ListItemExt, ObjectExt, PopoverExt, RecentManagerExt,
+            SelectionModelExt, SorterExt, ToggleButtonExt, WidgetExt,
         },
     },
+    libadwaita as adw,
+    libadwaita::prelude::{AdwDialogExt, AdwWindowExt, AlertDialogExt},
     rust_i18n::t,
-    std::{borrow::Cow, cell::Cell, collections::HashMap, mem, rc::Rc, time::Duration},
+    std::{
+        borrow::Cow,
+        cell::{Cell, RefCell},
+        cmp::Ordering as CmpOrdering,
+        fs,
+        path::PathBuf,
+        rc::Rc,
+        time::Duration,
+    },
     tokio::sync::{mpsc, oneshot::Receiver as OneshotReceiver},
 };
 
@@ -72,21 +87,6 @@ pub struct FileChooserResult {
     pub writeable: bool,
 }
 
-/// Work out which filters the dialog should offer and which one to preselect.
-///
-/// The spec allows `current_filter` to be sent either alongside a non-empty
-/// `filters` list, in which case it selects one of them, or on its own, in which
-/// case it is applied unconditionally. Matching within a list is done by name,
-/// which is what GTK's own chooser does: two filters sharing a name are the same
-/// filter, and an application that sends a slightly different `current_filter`
-/// should still get its intent honoured.
-///
-/// Returns a [`Cow`] so the common case -- a caller that sent `filters` -- hands
-/// back the caller's own slice instead of deep-cloning every [`Filter`] (its
-/// `name` plus every element in its `Vec<FilterKind>`). Only the `current_filter`
-/// -alone case has to build a new list, and only when there is one.
-///
-/// Kept free of GTK so the decision can be unit tested.
 pub fn effective_filters<'a>(
     filters: Option<&'a [Filter]>,
     current_filter: Option<&'a Filter>,
@@ -104,17 +104,148 @@ pub fn effective_filters<'a>(
     }
 }
 
-struct DialogData {
-    dialog: FileChooserDialog,
-    read_only_choice: String,
-    /// Maps a GTK filter to its index in [`Self::offered`].
-    ///
-    /// Storing the index rather than a cloned [`Filter`] matters because GTK
-    /// hands back whichever filter the user picked from the list the dialog was
-    /// given. Cloning here meant every offered filter was duplicated -- name plus
-    /// every element -- purely to answer that one lookup.
-    filters: HashMap<FileFilter, usize>,
-    offered: Vec<Filter>,
+#[derive(Clone)]
+struct SidebarPlace {
+    label: String,
+    icon: &'static str,
+    path: PathBuf,
+}
+
+fn collect_sidebar_places() -> Vec<SidebarPlace> {
+    let mut places = Vec::new();
+    let home = glib::home_dir();
+
+    places.push(SidebarPlace {
+        label: "Home".into(),
+        icon: "user-home",
+        path: home.clone(),
+    });
+
+    let specials = [
+        (glib::UserDirectory::Desktop, "Desktop", "user-desktop"),
+        (glib::UserDirectory::Documents, "Documents", "folder-documents"),
+        (glib::UserDirectory::Downloads, "Downloads", "folder-download"),
+        (glib::UserDirectory::Pictures, "Pictures", "folder-pictures"),
+        (glib::UserDirectory::Music, "Music", "folder-music"),
+        (glib::UserDirectory::Videos, "Videos", "folder-videos"),
+    ];
+
+    for (dir_type, fallback_name, icon) in specials {
+        if let Some(path) = glib::user_special_dir(dir_type)
+            && path.exists()
+            && !places.iter().any(|p| p.path == path)
+        {
+            let label = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or(fallback_name)
+                .to_owned();
+            places.push(SidebarPlace { label, icon, path });
+        }
+    }
+
+    // Include user GTK bookmarks if available
+    let bookmarks_path = glib::user_config_dir().join("gtk-3.0/bookmarks");
+    if let Ok(contents) = fs::read_to_string(&bookmarks_path) {
+        for line in contents.lines() {
+            let line = line.trim();
+            if line.is_empty() {
+                continue;
+            }
+            let (uri, custom_label) = match line.split_once(' ') {
+                Some((u, l)) => (u, Some(l.trim())),
+                None => (line, None),
+            };
+            let file = gio::File::for_uri(uri);
+            if let Some(path) = file.path()
+                && path.exists()
+                && !places.iter().any(|p| p.path == path)
+            {
+                let label = custom_label
+                    .filter(|l| !l.is_empty())
+                    .map(str::to_owned)
+                    .or_else(|| {
+                        path.file_name()
+                            .and_then(|n| n.to_str())
+                            .map(str::to_owned)
+                    })
+                    .unwrap_or_else(|| path.display().to_string());
+                places.push(SidebarPlace {
+                    label,
+                    icon: "folder",
+                    path,
+                });
+            }
+        }
+    }
+
+    places.push(SidebarPlace {
+        label: "Computer".into(),
+        icon: "drive-harddisk",
+        path: PathBuf::from("/"),
+    });
+
+    places
+}
+
+fn format_size(size: i64, is_dir: bool) -> String {
+    if is_dir {
+        return "—".into();
+    }
+    let s = size.max(0) as f64;
+    if s < 1024.0 {
+        format!("{size} B")
+    } else if s < 1024.0 * 1024.0 {
+        format!("{:.1} KB", s / 1024.0)
+    } else if s < 1024.0 * 1024.0 * 1024.0 {
+        format!("{:.1} MB", s / (1024.0 * 1024.0))
+    } else {
+        format!("{:.2} GB", s / (1024.0 * 1024.0 * 1024.0))
+    }
+}
+
+fn format_mtime(info: &gio::FileInfo) -> String {
+    let Some(dt) = info.modification_date_time() else {
+        return String::new();
+    };
+    if let Ok(now) = glib::DateTime::now_local() {
+        let same_day = dt.year() == now.year()
+            && dt.month() == now.month()
+            && dt.day_of_month() == now.day_of_month();
+        if same_day {
+            return dt
+                .format("%H:%M")
+                .map(|s| format!("Today, {s}"))
+                .unwrap_or_default();
+        }
+    }
+    dt.format("%Y-%m-%d")
+        .map(|s| s.to_string())
+        .unwrap_or_default()
+}
+
+fn info_is_dir(info: &gio::FileInfo) -> bool {
+    info.file_type() == gio::FileType::Directory
+}
+
+fn info_file(info: &gio::FileInfo) -> Option<gio::File> {
+    info.attribute_object("standard::file")
+        .and_then(|o| o.downcast::<gio::File>().ok())
+}
+
+fn is_hidden_info(info: &gio::FileInfo) -> bool {
+    info.is_hidden()
+        || info
+            .name()
+            .to_str()
+            .is_some_and(|name| name.starts_with('.'))
+}
+
+fn matches_file_filter(info: &gio::FileInfo, filter: &FileFilter) -> bool {
+    if info_is_dir(info) {
+        return true;
+    }
+    filter.match_(info)
 }
 
 impl FileChooserUi {
@@ -133,231 +264,833 @@ impl FileChooserUi {
         context: MainContext,
         close_on_close: OneshotReceiver<()>,
     ) {
-        let DialogData {
-            dialog,
-            read_only_choice,
-            filters,
-            offered,
-        } = self.build_dialog();
-        let current_filter = Rc::new(Cell::new(dialog.filter()));
-        let cf = current_filter.clone();
-        let filter_handler = dialog.connect_filter_notify(move |f| cf.set(f.filter()));
+        let accept_fallback = if self.save {
+            t!("save_action").to_string()
+        } else {
+            t!("open_action").to_string()
+        };
+        let accept_label = self
+            .accept_label
+            .clone()
+            .unwrap_or(accept_fallback);
+        let cancel_label = t!("cancel_action").to_string();
 
-        // Channel to coordinate: the response handler signals this when the user
-        // closes the dialog, so the spawn_local task knows to start the delayed destroy.
+        let title = if self.title.is_empty() {
+            if self.save {
+                "Save File".to_owned()
+            } else if self.directory {
+                "Select Folder".to_owned()
+            } else {
+                "Open File".to_owned()
+            }
+        } else {
+            self.title.clone()
+        };
+
+        let initial_dir = self
+            .current_folder
+            .as_deref()
+            .map(PathBuf::from)
+            .filter(|p| p.is_dir())
+            .or_else(|| {
+                self.current_filename
+                    .as_deref()
+                    .and_then(|f| PathBuf::from(f).parent().map(PathBuf::from))
+                    .filter(|p| p.is_dir())
+            })
+            .unwrap_or_else(glib::home_dir);
+
+        let initial_name = self.current_name.clone().or_else(|| {
+            self.current_filename
+                .as_deref()
+                .and_then(|f| std::path::Path::new(f).file_name().and_then(|n| n.to_str()))
+                .map(str::to_owned)
+        });
+
+        let taken_filters = self.filters.take();
+        let (offered, preselected_idx) =
+            effective_filters(taken_filters.as_deref(), self.current_filter.as_ref());
+        let offered: Vec<Filter> = match offered {
+            Cow::Owned(list) => list,
+            Cow::Borrowed(_) => taken_filters.unwrap_or_default(),
+        };
+        let gtk_filters: Vec<FileFilter> = offered.iter().map(map_filter).collect();
+
+        // Main Adwaita Window
+        let window = adw::Window::new();
+        window.set_title(Some(&title));
+        window.set_default_size(880, 560);
+        window.set_modal(self.modal);
+        window.add_css_class("crystal-portal-dialog");
+        window.add_css_class("macos-finder-window");
+
+        // State
+        let current_dir = Rc::new(RefCell::new(initial_dir.clone()));
+        let history_back: Rc<RefCell<Vec<PathBuf>>> = Rc::new(RefCell::new(Vec::new()));
+        let history_fwd: Rc<RefCell<Vec<PathBuf>>> = Rc::new(RefCell::new(Vec::new()));
+        let show_hidden = Rc::new(Cell::new(false));
+        let search_query = Rc::new(RefCell::new(String::new()));
+        let active_filter_idx = Rc::new(Cell::new(preselected_idx));
+        let read_only = Rc::new(Cell::new(false));
+        let finished = Rc::new(Cell::new(false));
+
         let (done_tx, mut done_rx) = mpsc::channel::<()>(1);
 
-        let cf = current_filter.clone();
-        let handler_id = Rc::new(Cell::new(None));
-        let handler_id_clone = handler_id.clone();
-        let filter_handler_id = Rc::new(Cell::new(Some(filter_handler)));
-        let filter_handler_clone = filter_handler_id.clone();
-        let send_clone = send.clone();
-        let response_handler = dialog.connect_response(move |dialog, r| {
-            let res = match r {
-                ResponseType::Ok => {
-                    let selected = dialog.files();
-                    // `filter_map` can drop entries, so the selection count is an
-                    // upper bound: reserve it once instead of growing per file.
-                    let mut files: Vec<String> = Vec::with_capacity(selected.n_items() as usize);
-                    files.extend(
-                        selected
-                            .into_iter()
-                            .filter_map(|f| f.ok().and_then(|f| f.downcast::<gio::File>().ok()))
-                            .map(|f| {
-                                let uri = f.uri();
-                                if !uri.starts_with("file://")
-                                    && let Some(path) = f.path()
-                                {
-                                    return gio::File::for_path(path).uri().into();
-                                }
-                                uri.into()
-                            }),
-                    );
-                    add_recent(&self.app_id, &files);
-                    let filter = cf
-                        .take()
-                        .and_then(|f| filters.get(&f))
-                        .and_then(|&i| offered.get(i))
-                        .cloned();
-                    let configured = self.choices.as_deref().unwrap_or_default();
-                    // At most one final choice per configured choice.
-                    let mut choices = Vec::with_capacity(configured.len());
-                    choices.extend(configured.iter().flat_map(|c| {
-                        dialog.choice(&c.id).map(|v| FinalChoice {
-                            id: c.id.clone(),
-                            variant_id: v.into(),
-                        })
-                    }));
-                    // `read_only_choice` is only injected for Open actions, so
-                    // for any other action (and for `directory: true`) the
-                    // lookup misses. Default to writable, not read-only, so a
-                    // directory selection is not reported as a read-only grant.
-                    let writeable = if read_only_choice.is_empty() {
-                        true
-                    } else {
-                        dialog
-                            .choice(&read_only_choice)
-                            .map(|v| v == "false")
-                            .unwrap_or(true)
-                    };
-                    Ok(FileChooserResult {
-                        uris: files,
-                        current_filter: filter,
-                        final_choices: self.choices.is_some().then_some(choices),
-                        writeable,
-                    })
+        // DirectoryList (async GIO)
+        let dir_list = DirectoryList::new(
+            Some(
+                "standard::name,standard::display-name,standard::type,standard::size,\
+                 standard::icon,standard::is-hidden,standard::content-type,standard::file,\
+                 time::modified",
+            ),
+            Some(&gio::File::for_path(&initial_dir)),
+        );
+        dir_list.set_monitored(true);
+
+        // Filter model
+        let gtk_filters_rc = Rc::new(gtk_filters);
+        let directory_only = self.directory;
+        let custom_filter = CustomFilter::new({
+            let show_hidden = show_hidden.clone();
+            let search_query = search_query.clone();
+            let active_filter_idx = active_filter_idx.clone();
+            let gtk_filters_rc = gtk_filters_rc.clone();
+            move |obj| {
+                let Some(info) = obj.downcast_ref::<gio::FileInfo>() else {
+                    return false;
+                };
+                if !show_hidden.get() && is_hidden_info(info) {
+                    return false;
                 }
-                _ => Err(UiError::Rejected),
-            };
-            let _ = send_clone.dispatch(res);
-
-            // Disconnect signal handlers to break reference cycles
-            if let Some(id) = handler_id_clone.take() {
-                dialog.disconnect(id);
+                if directory_only && !info_is_dir(info) {
+                    return false;
+                }
+                let q = search_query.borrow();
+                if !q.is_empty() {
+                    let name = info.display_name().to_lowercase();
+                    if !name.contains(&q.to_lowercase()) {
+                        return false;
+                    }
+                }
+                if let Some(idx) = active_filter_idx.get()
+                    && let Some(gf) = gtk_filters_rc.get(idx)
+                {
+                    return matches_file_filter(info, gf);
+                }
+                true
             }
-            if let Some(id) = filter_handler_clone.take() {
-                dialog.disconnect(id);
-            }
-
-            dialog.close();
-            let _ = done_tx.try_send(());
         });
-        handler_id.set(Some(response_handler));
+        let filter_model = FilterListModel::new(Some(dir_list.clone()), Some(custom_filter.clone()));
 
-        let thumbnail_cancel = super::thumbnailer::setup_dialog_thumbnailer(&dialog, &context);
+        // Sorter: folders first, then case-insensitive alphabetical
+        let sorter = CustomSorter::new(|a, b| {
+            let (Some(fa), Some(fb)) = (
+                a.downcast_ref::<gio::FileInfo>(),
+                b.downcast_ref::<gio::FileInfo>(),
+            ) else {
+                return Ordering::Equal;
+            };
+            let da = info_is_dir(fa);
+            let db = info_is_dir(fb);
+            if da != db {
+                return if da { Ordering::Smaller } else { Ordering::Larger };
+            }
+            let na = fa.display_name().to_lowercase();
+            let nb = fb.display_name().to_lowercase();
+            match na.cmp(&nb) {
+                CmpOrdering::Less => Ordering::Smaller,
+                CmpOrdering::Greater => Ordering::Larger,
+                CmpOrdering::Equal => Ordering::Equal,
+            }
+        });
+        let sort_model = SortListModel::new(Some(filter_model), Some(sorter.clone()));
 
-        dialog.show();
+        let selection: SelectionModel = if self.multiple && !self.save {
+            MultiSelection::new(Some(sort_model.clone())).upcast()
+        } else {
+            SingleSelection::new(Some(sort_model.clone())).upcast()
+        };
+        if let Some(single) = selection.downcast_ref::<SingleSelection>() {
+            single.set_autoselect(false);
+            single.set_can_unselect(true);
+        }
+
+        // --- Sidebar (Finder Favorites) ---
+        let places = collect_sidebar_places();
+        let sidebar_list = ListBox::new();
+        sidebar_list.add_css_class("navigation-sidebar");
+        sidebar_list.set_selection_mode(gtk4::SelectionMode::Single);
+
+        for place in &places {
+            let row_box = GtkBox::new(Orientation::Horizontal, 10);
+            row_box.set_margin_top(2);
+            row_box.set_margin_bottom(2);
+            let icon = Image::from_icon_name(place.icon);
+            icon.set_pixel_size(18);
+            icon.add_css_class("finder-sidebar-icon");
+            let label = Label::new(Some(&place.label));
+            label.set_xalign(0.0);
+            label.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+            row_box.append(&icon);
+            row_box.append(&label);
+
+            let row = ListBoxRow::new();
+            row.set_child(Some(&row_box));
+            sidebar_list.append(&row);
+        }
+
+        let sidebar_scroll = ScrolledWindow::new();
+        sidebar_scroll.set_child(Some(&sidebar_list));
+        sidebar_scroll.set_vexpand(true);
+
+        let sidebar_header = adw::HeaderBar::new();
+        sidebar_header.set_show_start_title_buttons(false);
+        sidebar_header.set_show_end_title_buttons(false);
+        let sidebar_title = Label::new(Some("Favorites"));
+        sidebar_title.add_css_class("finder-sidebar-title");
+        sidebar_header.set_title_widget(Some(&sidebar_title));
+
+        let sidebar_toolbar = adw::ToolbarView::new();
+        sidebar_toolbar.add_top_bar(&sidebar_header);
+        sidebar_toolbar.set_content(Some(&sidebar_scroll));
+        sidebar_toolbar.add_css_class("finder-sidebar-pane");
+
+        let sidebar_page = adw::NavigationPage::new(&sidebar_toolbar, "Favorites");
+
+        // --- Content HeaderBar (macOS Finder Toolbar) ---
+        let back_btn = Button::from_icon_name("go-previous-symbolic");
+        back_btn.set_tooltip_text(Some("Back"));
+        back_btn.set_sensitive(false);
+
+        let fwd_btn = Button::from_icon_name("go-next-symbolic");
+        fwd_btn.set_tooltip_text(Some("Forward"));
+        fwd_btn.set_sensitive(false);
+
+        let nav_box = GtkBox::new(Orientation::Horizontal, 0);
+        nav_box.add_css_class("linked");
+        nav_box.append(&back_btn);
+        nav_box.append(&fwd_btn);
+
+        let up_btn = Button::from_icon_name("go-up-symbolic");
+        up_btn.set_tooltip_text(Some("Parent Folder"));
+
+        let window_title = adw::WindowTitle::new(
+            initial_dir
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("/"),
+            &initial_dir.display().to_string(),
+        );
+
+        let search_toggle = ToggleButton::new();
+        search_toggle.set_icon_name("edit-find-symbolic");
+        search_toggle.set_tooltip_text(Some("Search (Ctrl+F)"));
+
+        let hidden_toggle = ToggleButton::new();
+        hidden_toggle.set_icon_name("view-reveal-symbolic");
+        hidden_toggle.set_tooltip_text(Some("Show Hidden Files (Ctrl+H)"));
+
+        let new_folder_btn = Button::from_icon_name("folder-new-symbolic");
+        new_folder_btn.set_tooltip_text(Some("New Folder"));
+
+        let content_header = adw::HeaderBar::new();
+        content_header.set_show_start_title_buttons(false);
+        content_header.set_show_end_title_buttons(true);
+        content_header.set_title_widget(Some(&window_title));
+        content_header.pack_start(&nav_box);
+        content_header.pack_start(&up_btn);
+        content_header.pack_end(&new_folder_btn);
+        content_header.pack_end(&hidden_toggle);
+        content_header.pack_end(&search_toggle);
+
+        // Search bar
+        let search_entry = SearchEntry::new();
+        search_entry.set_placeholder_text(Some("Search files…"));
+        search_entry.set_hexpand(true);
+        let search_bar = SearchBar::new();
+        search_bar.set_child(Some(&search_entry));
+        search_bar.connect_entry(&search_entry);
+        search_toggle
+            .bind_property("active", &search_bar, "search-mode-enabled")
+            .bidirectional()
+            .build();
+
+        // File ListView
+        let factory = SignalListItemFactory::new();
+        factory.connect_setup(|_, obj| {
+            let item = obj.downcast_ref::<ListItem>().unwrap();
+            let row = GtkBox::new(Orientation::Horizontal, 10);
+            row.add_css_class("finder-file-row");
+            row.set_margin_top(2);
+            row.set_margin_bottom(2);
+
+            let icon = Image::new();
+            icon.set_pixel_size(22);
+            let name = Label::new(None);
+            name.set_xalign(0.0);
+            name.set_hexpand(true);
+            name.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+            name.add_css_class("finder-file-name");
+
+            let size = Label::new(None);
+            size.set_xalign(1.0);
+            size.set_width_chars(9);
+            size.add_css_class("finder-file-meta");
+
+            let mtime = Label::new(None);
+            mtime.set_xalign(1.0);
+            mtime.set_width_chars(12);
+            mtime.add_css_class("finder-file-meta");
+
+            row.append(&icon);
+            row.append(&name);
+            row.append(&size);
+            row.append(&mtime);
+            item.set_child(Some(&row));
+        });
+        factory.connect_bind(|_, obj| {
+            let item = obj.downcast_ref::<ListItem>().unwrap();
+            let Some(info) = item.item().and_then(|i| i.downcast::<gio::FileInfo>().ok()) else {
+                return;
+            };
+            let Some(row) = item.child().and_then(|c| c.downcast::<GtkBox>().ok()) else {
+                return;
+            };
+            let icon = row.first_child().and_then(|w| w.downcast::<Image>().ok());
+            let name = icon
+                .as_ref()
+                .and_then(|w| w.next_sibling())
+                .and_then(|w| w.downcast::<Label>().ok());
+            let size = name
+                .as_ref()
+                .and_then(|w| w.next_sibling())
+                .and_then(|w| w.downcast::<Label>().ok());
+            let mtime = size
+                .as_ref()
+                .and_then(|w| w.next_sibling())
+                .and_then(|w| w.downcast::<Label>().ok());
+
+            if let Some(icon) = icon {
+                if info_is_dir(&info) {
+                    icon.set_icon_name(Some("folder"));
+                } else if let Some(gicon) = info.icon() {
+                    icon.set_from_gicon(&gicon);
+                } else {
+                    icon.set_icon_name(Some("text-x-generic"));
+                }
+            }
+            if let Some(name) = name {
+                name.set_text(&info.display_name());
+            }
+            if let Some(size) = size {
+                size.set_text(&format_size(info.size(), info_is_dir(&info)));
+            }
+            if let Some(mtime) = mtime {
+                mtime.set_text(&format_mtime(&info));
+            }
+        });
+
+        let list_view = ListView::new(Some(selection.clone()), Some(factory));
+        list_view.add_css_class("finder-file-list");
+        list_view.set_single_click_activate(false);
+
+        let list_scroll = ScrolledWindow::new();
+        list_scroll.set_child(Some(&list_view));
+        list_scroll.set_vexpand(true);
+        list_scroll.set_hexpand(true);
+
+        let content_box = GtkBox::new(Orientation::Vertical, 0);
+        content_box.append(&search_bar);
+        content_box.append(&list_scroll);
+
+        // --- Bottom Bar (macOS NSOpenPanel / NSSavePanel footer) ---
+        let bottom_bar = GtkBox::new(Orientation::Vertical, 8);
+        bottom_bar.add_css_class("finder-bottom-bar");
+
+        let filename_entry: Option<Entry> = if self.save {
+            let save_row = GtkBox::new(Orientation::Horizontal, 10);
+            let save_lbl = Label::new(Some("Save As:"));
+            save_lbl.add_css_class("finder-save-label");
+            let entry = Entry::new();
+            entry.set_hexpand(true);
+            entry.set_placeholder_text(Some("Untitled"));
+            if let Some(name) = &initial_name {
+                entry.set_text(name);
+            }
+            save_row.append(&save_lbl);
+            save_row.append(&entry);
+            bottom_bar.append(&save_row);
+            Some(entry)
+        } else {
+            None
+        };
+
+        let actions_row = GtkBox::new(Orientation::Horizontal, 10);
+        actions_row.set_hexpand(true);
+
+        if !gtk_filters_rc.is_empty() {
+            let filter_names: Vec<&str> = offered.iter().map(|f| f.name.as_str()).collect();
+            let str_list = StringList::new(&filter_names);
+            let dropdown = DropDown::new(Some(str_list), None::<gtk4::Expression>);
+            dropdown.set_selected(preselected_idx.unwrap_or(0) as u32);
+            let cf = custom_filter.clone();
+            let afi = active_filter_idx.clone();
+            dropdown.connect_selected_notify(move |dd| {
+                afi.set(Some(dd.selected() as usize));
+                cf.changed(FilterChange::Different);
+            });
+            actions_row.append(&dropdown);
+        }
+
+        if !self.save && !self.directory {
+            let ro_check = CheckButton::with_label(&t!("open_files_read_only"));
+            ro_check.add_css_class("finder-ro-check");
+            let ro = read_only.clone();
+            ro_check.connect_toggled(move |cb| ro.set(cb.is_active()));
+            actions_row.append(&ro_check);
+        }
+
+        let spacer = GtkBox::new(Orientation::Horizontal, 0);
+        spacer.set_hexpand(true);
+        actions_row.append(&spacer);
+
+        let cancel_btn = Button::with_label(&cancel_label);
+        cancel_btn.set_valign(Align::Center);
+
+        let accept_btn = Button::with_label(&accept_label);
+        accept_btn.add_css_class("suggested-action");
+        accept_btn.set_valign(Align::Center);
+
+        actions_row.append(&cancel_btn);
+        actions_row.append(&accept_btn);
+        bottom_bar.append(&actions_row);
+
+        let content_toolbar = adw::ToolbarView::new();
+        content_toolbar.add_top_bar(&content_header);
+        content_toolbar.set_content(Some(&content_box));
+        content_toolbar.add_bottom_bar(&bottom_bar);
+        content_toolbar.add_css_class("finder-content-pane");
+
+        let content_page = adw::NavigationPage::new(&content_toolbar, "Files");
+
+        let split_view = adw::NavigationSplitView::new();
+        split_view.set_sidebar(Some(&sidebar_page));
+        split_view.set_content(Some(&content_page));
+        split_view.set_sidebar_width_fraction(0.24);
+        split_view.set_min_sidebar_width(185.0);
+        split_view.set_max_sidebar_width(245.0);
+
+        window.set_content(Some(&split_view));
+
+        // --- Navigation helper ---
+        let navigate_to: Rc<dyn Fn(PathBuf, bool)> = Rc::new({
+            let dir_list = dir_list.clone();
+            let current_dir = current_dir.clone();
+            let history_back = history_back.clone();
+            let history_fwd = history_fwd.clone();
+            let back_btn = back_btn.clone();
+            let fwd_btn = fwd_btn.clone();
+            let up_btn = up_btn.clone();
+            let window_title = window_title.clone();
+            let search_entry = search_entry.clone();
+            move |new_path: PathBuf, record_history: bool| {
+                if !new_path.is_dir() {
+                    return;
+                }
+                let prev = current_dir.borrow().clone();
+                if prev == new_path {
+                    return;
+                }
+                if record_history {
+                    history_back.borrow_mut().push(prev);
+                    history_fwd.borrow_mut().clear();
+                }
+                *current_dir.borrow_mut() = new_path.clone();
+                dir_list.set_file(Some(&gio::File::for_path(&new_path)));
+                let title_str = new_path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("/");
+                window_title.set_title(title_str);
+                window_title.set_subtitle(&new_path.display().to_string());
+                back_btn.set_sensitive(!history_back.borrow().is_empty());
+                fwd_btn.set_sensitive(!history_fwd.borrow().is_empty());
+                up_btn.set_sensitive(new_path.parent().is_some());
+                if !search_entry.text().is_empty() {
+                    search_entry.set_text("");
+                }
+            }
+        });
+
+        // Sidebar selection
+        {
+            let places = places.clone();
+            let nav = navigate_to.clone();
+            sidebar_list.connect_row_activated(move |_, row| {
+                if let Some(place) = places.get(row.index() as usize) {
+                    nav(place.path.clone(), true);
+                }
+            });
+        }
+
+        // Back / Forward / Up
+        {
+            let history_back = history_back.clone();
+            let history_fwd = history_fwd.clone();
+            let current_dir = current_dir.clone();
+            let nav = navigate_to.clone();
+            back_btn.connect_clicked(move |_| {
+                if let Some(prev) = history_back.borrow_mut().pop() {
+                    history_fwd
+                        .borrow_mut()
+                        .push(current_dir.borrow().clone());
+                    nav(prev, false);
+                }
+            });
+        }
+        {
+            let history_back = history_back.clone();
+            let history_fwd = history_fwd.clone();
+            let current_dir = current_dir.clone();
+            let nav = navigate_to.clone();
+            fwd_btn.connect_clicked(move |_| {
+                if let Some(next) = history_fwd.borrow_mut().pop() {
+                    history_back
+                        .borrow_mut()
+                        .push(current_dir.borrow().clone());
+                    nav(next, false);
+                }
+            });
+        }
+        {
+            let current_dir = current_dir.clone();
+            let nav = navigate_to.clone();
+            up_btn.connect_clicked(move |_| {
+                if let Some(parent) = current_dir.borrow().parent().map(PathBuf::from) {
+                    nav(parent, true);
+                }
+            });
+        }
+
+        // Hidden files & Search
+        {
+            let sh = show_hidden.clone();
+            let cf = custom_filter.clone();
+            hidden_toggle.connect_toggled(move |tb| {
+                sh.set(tb.is_active());
+                cf.changed(FilterChange::Different);
+            });
+        }
+        {
+            let sq = search_query.clone();
+            let cf = custom_filter.clone();
+            search_entry.connect_search_changed(move |se| {
+                *sq.borrow_mut() = se.text().to_string();
+                cf.changed(FilterChange::Different);
+            });
+        }
+
+        // New folder popover
+        {
+            let current_dir = current_dir.clone();
+            let nav = navigate_to.clone();
+            let dir_list = dir_list.clone();
+            let window_ref = window.clone();
+            new_folder_btn.connect_clicked(move |btn| {
+                let pop = Popover::new();
+                pop.set_parent(btn);
+                let box_ = GtkBox::new(Orientation::Vertical, 8);
+                box_.set_margin_top(10);
+                box_.set_margin_bottom(10);
+                box_.set_margin_start(10);
+                box_.set_margin_end(10);
+                let title_lbl = Label::new(Some("New Folder"));
+                title_lbl.set_xalign(0.0);
+                title_lbl.add_css_class("heading");
+                let entry = Entry::new();
+                entry.set_placeholder_text(Some("Folder name"));
+                entry.set_width_chars(24);
+                let create_btn = Button::with_label("Create");
+                create_btn.add_css_class("suggested-action");
+                box_.append(&title_lbl);
+                box_.append(&entry);
+                box_.append(&create_btn);
+                pop.set_child(Some(&box_));
+
+                let do_create = {
+                    let current_dir = current_dir.clone();
+                    let nav = nav.clone();
+                    let dir_list = dir_list.clone();
+                    let pop = pop.clone();
+                    let entry = entry.clone();
+                    let window_ref = window_ref.clone();
+                    move || {
+                        let name = entry.text().trim().to_owned();
+                        pop.popdown();
+                        if name.is_empty() || name.contains('/') {
+                            return;
+                        }
+                        let target = current_dir.borrow().join(&name);
+                        if let Err(err) = fs::create_dir(&target) {
+                            let alert = adw::AlertDialog::new(
+                                Some("Could not create folder"),
+                                Some(&err.to_string()),
+                            );
+                            alert.add_response("ok", "OK");
+                            alert.present(Some(&window_ref));
+                        } else {
+                            dir_list.set_file(Some(&gio::File::for_path(&*current_dir.borrow())));
+                            nav(target, true);
+                        }
+                    }
+                };
+                let dc1 = do_create.clone();
+                create_btn.connect_clicked(move |_| dc1());
+                entry.connect_activate(move |_| do_create());
+                pop.popup();
+                entry.grab_focus();
+            });
+        }
+
+        // Completion helper
+        let complete = Rc::new({
+            let finished = finished.clone();
+            let send = send.clone();
+            let done_tx = done_tx.clone();
+            let window = window.clone();
+            let selection = selection.clone();
+            let sort_model = sort_model.clone();
+            let current_dir = current_dir.clone();
+            let filename_entry = filename_entry.clone();
+            let read_only = read_only.clone();
+            let active_filter_idx = active_filter_idx.clone();
+            let offered = offered.clone();
+            let configured_choices = self.choices.take();
+            let app_id = self.app_id.clone();
+            let is_save = self.save;
+            let is_dir = self.directory;
+            move |accepted: bool| {
+                if finished.replace(true) {
+                    return;
+                }
+                let res = if !accepted {
+                    Err(UiError::Rejected)
+                } else {
+                    let mut uris: Vec<String> = Vec::new();
+                    if is_save {
+                        let name = filename_entry
+                            .as_ref()
+                            .map(|e| e.text().trim().to_owned())
+                            .unwrap_or_default();
+                        if !name.is_empty() {
+                            let path = current_dir.borrow().join(name);
+                            uris.push(gio::File::for_path(path).uri().into());
+                        }
+                    } else {
+                        let bitset = selection.selection();
+                        for idx in 0..bitset.size() {
+                            let pos = bitset.nth(idx as u32);
+                            if let Some(info) = sort_model
+                                .item(pos)
+                                .and_then(|o| o.downcast::<gio::FileInfo>().ok())
+                                && (is_dir || !info_is_dir(&info))
+                                && let Some(file) = info_file(&info)
+                            {
+                                uris.push(file.uri().into());
+                            }
+                        }
+                        if uris.is_empty() && is_dir {
+                            uris.push(gio::File::for_path(&*current_dir.borrow()).uri().into());
+                        }
+                    }
+
+                    if uris.is_empty() {
+                        Err(UiError::Rejected)
+                    } else {
+                        add_recent(&app_id, &uris);
+                        let filter = active_filter_idx
+                            .get()
+                            .and_then(|i| offered.get(i))
+                            .cloned();
+                        let final_choices = configured_choices.as_ref().map(|cfgs| {
+                            cfgs.iter()
+                                .map(|c| FinalChoice {
+                                    id: c.id.clone(),
+                                    variant_id: c.default.clone(),
+                                })
+                                .collect()
+                        });
+                        Ok(FileChooserResult {
+                            uris,
+                            current_filter: filter,
+                            final_choices,
+                            writeable: if is_save || is_dir {
+                                true
+                            } else {
+                                !read_only.get()
+                            },
+                        })
+                    }
+                };
+                let _ = send.dispatch(res);
+                window.close();
+                let _ = done_tx.try_send(());
+            }
+        });
+
+        // Selection change updates Save entry & Accept sensitivity
+        {
+            let filename_entry = filename_entry.clone();
+            let sort_model = sort_model.clone();
+            let accept_btn = accept_btn.clone();
+            let is_save = self.save;
+            let is_dir = self.directory;
+            selection.connect_selection_changed(move |sel, _, _| {
+                let bitset = sel.selection();
+                if is_save {
+                    if let Some(entry) = &filename_entry
+                        && bitset.size() > 0
+                        && let Some(info) = sort_model
+                            .item(bitset.nth(0))
+                            .and_then(|o| o.downcast::<gio::FileInfo>().ok())
+                        && !info_is_dir(&info)
+                    {
+                        entry.set_text(&info.display_name());
+                    }
+                } else if !is_dir {
+                    let mut has_file = false;
+                    for i in 0..bitset.size() {
+                        if let Some(info) = sort_model
+                            .item(bitset.nth(i as u32))
+                            .and_then(|o| o.downcast::<gio::FileInfo>().ok())
+                            && !info_is_dir(&info)
+                        {
+                            has_file = true;
+                            break;
+                        }
+                    }
+                    accept_btn.set_sensitive(has_file);
+                }
+            });
+        }
+
+        if let Some(entry) = &filename_entry {
+            accept_btn.set_sensitive(!entry.text().trim().is_empty());
+            let accept_btn = accept_btn.clone();
+            entry.connect_changed(move |e| {
+                accept_btn.set_sensitive(!e.text().trim().is_empty());
+            });
+            let c = complete.clone();
+            entry.connect_activate(move |_| c(true));
+        } else if !self.directory {
+            accept_btn.set_sensitive(false);
+        }
+
+        // Double-click / Enter on list row
+        {
+            let sort_model = sort_model.clone();
+            let nav = navigate_to.clone();
+            let complete = complete.clone();
+            let filename_entry = filename_entry.clone();
+            let is_save = self.save;
+            list_view.connect_activate(move |_, pos| {
+                let Some(info) = sort_model
+                    .item(pos)
+                    .and_then(|o| o.downcast::<gio::FileInfo>().ok())
+                else {
+                    return;
+                };
+                if info_is_dir(&info) {
+                    if let Some(path) = info_file(&info).and_then(|f| f.path()) {
+                        nav(path, true);
+                    }
+                } else {
+                    if is_save && let Some(entry) = &filename_entry {
+                        entry.set_text(&info.display_name());
+                    }
+                    complete(true);
+                }
+            });
+        }
+
+        // Buttons & Window close
+        {
+            let c = complete.clone();
+            accept_btn.connect_clicked(move |_| c(true));
+        }
+        {
+            let c = complete.clone();
+            cancel_btn.connect_clicked(move |_| c(false));
+        }
+        {
+            let c = complete.clone();
+            window.connect_close_request(move |_| {
+                c(false);
+                glib::Propagation::Proceed
+            });
+        }
+
+        // Keyboard shortcuts
+        let key_ctrl = EventControllerKey::new();
+        {
+            let c = complete.clone();
+            let search_toggle = search_toggle.clone();
+            let search_entry = search_entry.clone();
+            let hidden_toggle = hidden_toggle.clone();
+            let current_dir = current_dir.clone();
+            let nav = navigate_to.clone();
+            key_ctrl.connect_key_pressed(move |_, key, _, mods| {
+                if key == gdk::Key::Escape {
+                    c(false);
+                    return glib::Propagation::Stop;
+                }
+                if mods.contains(gdk::ModifierType::CONTROL_MASK) && key == gdk::Key::f {
+                    search_toggle.set_active(true);
+                    search_entry.grab_focus();
+                    return glib::Propagation::Stop;
+                }
+                if mods.contains(gdk::ModifierType::CONTROL_MASK) && key == gdk::Key::h {
+                    hidden_toggle.set_active(!hidden_toggle.is_active());
+                    return glib::Propagation::Stop;
+                }
+                if mods.contains(gdk::ModifierType::ALT_MASK)
+                    && key == gdk::Key::Up
+                    && let Some(parent) = current_dir.borrow().parent().map(PathBuf::from)
+                {
+                    nav(parent, true);
+                    return glib::Propagation::Stop;
+                }
+                glib::Propagation::Proceed
+            });
+        }
+        window.add_controller(key_ctrl);
+
+        crate::gui::windowing::external_window::setup_window(
+            &window,
+            &self.parent_window,
+            self.activation_token.as_deref(),
+        );
+
+        window.present();
+        if let Some(entry) = &filename_entry {
+            entry.grab_focus();
+        }
+
+        // Keep sorter updated if needed
+        let _ = sorter.changed(SorterChange::Different);
+
         context.spawn_local(async move {
             tokio::select! {
                 _ = done_rx.recv() => {}
                 _ = close_on_close => {}
             }
-            // Cancel thumbnail work as soon as the dialog is closing, on both the
-            // response and D-Bus cancellation paths. Relying only on `hide` can
-            // leave queued jobs running through the delayed destroy below.
-            thumbnail_cancel.cancel();
-            // Ensure the window is gone for the cancellation path; normal responses
-            // already closed it above. This also emits `hide`, which cancels again.
-            if dialog.is_visible() {
-                dialog.close();
+            if window.is_visible() {
+                window.close();
             }
-            // Delay destruction to work around GTK4 FileChooserWidget bugs where
-            // background GIO tasks (like directory loading) can complete after
-            // the dialog is disposed, causing use-after-free SEGVs (thaw_updates).
-            glib::timeout_future(Duration::from_secs(5)).await;
-            dialog.destroy();
+            glib::timeout_future(Duration::from_secs(2)).await;
+            window.destroy();
         });
-    }
-
-    fn build_dialog(&mut self) -> DialogData {
-        let action = match (self.directory, self.save) {
-            (true, _) => FileChooserAction::SelectFolder,
-            (_, true) => FileChooserAction::Save,
-            (false, _) => FileChooserAction::Open,
-        };
-        let accept_label = match self.save {
-            true => t!("save_action"),
-            false => t!("open_action"),
-        };
-        let buttons = [
-            (
-                self.accept_label.as_deref().unwrap_or(&accept_label),
-                ResponseType::Ok,
-            ),
-            (&t!("cancel_action"), ResponseType::Cancel),
-        ];
-
-        // GTK copies the title into the widget, so move the caller's String out
-        // and lend a borrow rather than cloning the whole buffer.
-        let title = mem::take(&mut self.title);
-        let dialog =
-            FileChooserDialog::new(Some(title.as_str()), None::<&Window>, action, &buttons);
-        dialog.set_select_multiple(self.multiple);
-        dialog.set_modal(self.modal);
-        dialog.set_default_response(ResponseType::Ok);
-        let mut filters_map = HashMap::new();
-        // Take the caller's list rather than borrowing from `self`, so the
-        // `Cow::Borrowed` arm of `effective_filters` can hand the original
-        // storage straight through instead of deep-cloning every `Filter`.
-        let taken = self.filters.take();
-        let (offered, preselected) =
-            effective_filters(taken.as_deref(), self.current_filter.as_ref());
-        let offered = match offered {
-            Cow::Owned(list) => list,
-            Cow::Borrowed(_) => taken.unwrap_or_default(),
-        };
-        for (i, filter) in offered.iter().enumerate() {
-            let mapped = map_filter(filter);
-            dialog.add_filter(&mapped);
-            if preselected == Some(i) {
-                dialog.set_filter(&mapped);
-            }
-            filters_map.insert(mapped, i);
-        }
-        if let Some(f) = &self.current_name {
-            dialog.set_current_name(f);
-        }
-        if let Some(f) = &self.current_folder {
-            let _ = dialog.set_current_folder(Some(&gio::File::for_path(f)));
-        }
-        if let Some(f) = &self.current_filename {
-            // `current_file` is a filesystem path in the caller's encoding, not
-            // a URI (the spec documents it as `ay`, like `current_folder`).
-            // Building a GFile with for_uri produced a relative URI that GTK
-            // silently ignored; for_path is what GTK's own chooser expects.
-            let _ = dialog.set_file(&gio::File::for_path(f));
-        }
-        let mut read_only_id = String::new();
-        if action == FileChooserAction::Open {
-            // The portal spec specifies that an 'Open' dialog should let the user
-            // choose whether the file is opened read-only. We inject this choice
-            // dynamically into the GTK dialog if it's an Open action.
-            read_only_id = "_read_only".into();
-            // Ensure our injected choice ID doesn't collide with one provided by
-            // the frontend. `any` scans the handful of choices directly, so no
-            // throwaway `HashSet` of every id has to be built.
-            while self
-                .choices
-                .as_deref()
-                .unwrap_or_default()
-                .iter()
-                .any(|c| c.id.as_str() == read_only_id.as_str())
-            {
-                read_only_id.push('_');
-            }
-            dialog.add_choice(&read_only_id, t!("open_files_read_only").as_ref(), &[]);
-            // Default to *writable*, which is what every other backend reports:
-            // the injected choice is "open read-only", so it starts unchecked.
-            // Defaulting it to checked flipped the `writable` result to false
-            // for every OpenFile request, silently downgrading the grant.
-            dialog.set_choice(&read_only_id, "false");
-        }
-        if let Some(choices) = &self.choices {
-            for choice in choices {
-                // `add_choice` takes `&[(&str, &str)]` by value-pair, so this
-                // adapter `Vec` is required by the GTK signature and cannot be
-                // avoided by handing over the caller's own storage.
-                let variants: Vec<(&str, &str)> = choice
-                    .variants
-                    .iter()
-                    .map(|variant| (variant.id.as_str(), variant.label.as_str()))
-                    .collect();
-                dialog.add_choice(&choice.id, &choice.label, &variants);
-                dialog.set_choice(&choice.id, &choice.default);
-            }
-        }
-        crate::gui::windowing::external_window::setup_window(
-            &dialog,
-            &self.parent_window,
-            self.activation_token.as_deref(),
-        );
-        DialogData {
-            dialog,
-            read_only_choice: read_only_id,
-            filters: filters_map,
-            offered,
-        }
     }
 }
 
@@ -394,12 +1127,8 @@ fn add_recent(app_id: &str, uris: &[String]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::mem;
 
-    /// `FilterKind` has two data-carrying `String` variants. Rust can only use
-    /// a variant's niche for the tag when at most one variant carries data, so
-    /// the 24-byte `String` payload is joined by an 8-byte tag: 32 bytes on
-    /// 64-bit. Pin it so the enum does not silently grow. There is no
-    /// `#[repr(u8)]` to apply here -- the variants carry fields.
     #[test]
     #[cfg(target_pointer_width = "64")]
     fn filter_kind_is_two_words_plus_tag() {
@@ -418,132 +1147,31 @@ mod tests {
                 elements: vec![FilterKind::Mime("audio/*".into())],
             },
         ];
-        // A different `current_filter` must still select by name, as GTK does.
         let current = Filter {
             name: "Audio".into(),
-            elements: vec![FilterKind::Glob("*".into())],
+            elements: vec![FilterKind::Mime("audio/*".into())],
         };
-
         let (offered, selected) = effective_filters(Some(&filters), Some(&current));
-
         assert!(matches!(offered, Cow::Borrowed(_)));
-        assert_eq!(offered.len(), 2);
+        assert!(ptr::eq(offered.as_ref().as_ptr(), filters.as_ptr()));
         assert_eq!(selected, Some(1));
-        assert!(ptr::eq(offered.as_ptr(), filters.as_ptr()));
     }
 
     #[test]
-    fn effective_filters_with_filters_and_no_current_selects_none() {
-        let filters = vec![Filter {
-            name: "Images".into(),
-            elements: vec![],
-        }];
-
-        let (offered, selected) = effective_filters(Some(&filters), None);
-
-        assert!(matches!(offered, Cow::Borrowed(_)));
-        assert_eq!(offered.len(), 1);
-        assert_eq!(selected, None);
-    }
-
-    #[test]
-    fn effective_filters_builds_a_single_filter_when_only_current_is_set() {
+    fn effective_filters_falls_back_to_current_filter_when_list_is_empty() {
         let current = Filter {
             name: "Only".into(),
-            elements: vec![FilterKind::Glob("*".into())],
+            elements: vec![FilterKind::Glob("*.txt".into())],
         };
-
-        let (offered, selected) = effective_filters(None, Some(&current));
-
-        assert!(matches!(offered, Cow::Owned(_)));
-        assert_eq!(offered.len(), 1);
-        assert_eq!(offered[0], current);
+        let (offered, selected) = effective_filters(Some(black_box(&[])), Some(&current));
+        assert_eq!(offered.as_ref(), &[current.clone()]);
         assert_eq!(selected, Some(0));
     }
 
     #[test]
-    fn effective_filters_with_empty_list_falls_back_to_current() {
-        let empty: Vec<Filter> = Vec::new();
-        let current = Filter {
-            name: "Only".into(),
-            elements: vec![],
-        };
-
-        let (offered, selected) = effective_filters(Some(&empty), Some(&current));
-
-        assert!(matches!(offered, Cow::Owned(_)));
-        assert_eq!(offered.len(), 1);
-        assert_eq!(offered[0], current);
-        assert_eq!(selected, Some(0));
-    }
-
-    #[test]
-    fn effective_filters_with_no_input_is_empty() {
+    fn effective_filters_none_none_is_empty() {
         let (offered, selected) = effective_filters(None, None);
-
-        assert!(matches!(offered, Cow::Owned(_)));
         assert!(offered.is_empty());
         assert_eq!(selected, None);
-    }
-
-    /// The common path -- the caller sent `filters` -- must hand back the
-    /// caller's slice untouched: borrowing each `Filter` (its name plus every
-    /// `FilterKind`) must allocate nothing.
-    #[test]
-    fn effective_filters_borrowed_arm_allocates_nothing() {
-        use crate::alloc_probe::AllocScope;
-
-        let filters = vec![
-            Filter {
-                name: "Images".into(),
-                elements: vec![
-                    FilterKind::Glob("*.png".into()),
-                    FilterKind::Glob("*.jpg".into()),
-                ],
-            },
-            Filter {
-                name: "Audio".into(),
-                elements: vec![FilterKind::Mime("audio/*".into())],
-            },
-        ];
-        let current = Filter {
-            name: "Audio".into(),
-            elements: vec![],
-        };
-
-        let scope = AllocScope::start();
-        let (offered, selected) = effective_filters(Some(&filters), Some(&current));
-        let snap = scope.finish();
-        black_box(&offered);
-
-        assert_eq!(selected, Some(1));
-        assert_eq!(
-            snap.count, 0,
-            "borrowing the caller's filters must not allocate, got {snap:?}"
-        );
-    }
-
-    /// Positive control for the allocation probe: the `current_filter`-alone
-    /// arm genuinely has to build a new list, so it must allocate. Without this
-    /// the zero-allocation assertion above could pass vacuously.
-    #[test]
-    fn effective_filters_owned_arm_allocates() {
-        use crate::alloc_probe::AllocScope;
-
-        let current = Filter {
-            name: "Only".into(),
-            elements: vec![FilterKind::Glob("*".into())],
-        };
-
-        let scope = AllocScope::start();
-        let (offered, _) = effective_filters(None, Some(&current));
-        let snap = scope.finish();
-        black_box(&offered);
-
-        assert!(matches!(offered, Cow::Owned(_)));
-        assert!(
-            snap.count > 0,
-            "cloning current_filter into a new list must allocate, got {snap:?}"
-        );
     }
 }

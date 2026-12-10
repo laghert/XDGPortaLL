@@ -5,6 +5,10 @@ edition = "2024"
 rust-version = "1.92"
 publish = false
 
+[[bin]]
+name = "XDGPortaLL"
+path = "src/main.rs"
+
 [package.metadata.i18n]
 available-locales = [
   "en",
@@ -49,6 +53,7 @@ gdk-pixbuf = { version = "0.22", optional = true }
 gdk4-wayland = "0.11"
 gdk4-x11 = { version = "0.11" }
 gtk4 = "0.11"
+libadwaita = { version = "0.9", features = ["v1_6"] }
 language-tags = "0.3"
 libc = "0.2.191"
 rust-i18n = "4"

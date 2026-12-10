@@ -260,6 +260,7 @@ impl PrintUi {
         close_on_close: OneshotReceiver<()>,
     ) {
         let dialog = PrintUnixDialog::new(Some(&self.title), None::<&Window>);
+        dialog.add_css_class("crystal-portal-dialog");
         dialog.set_modal(true);
 
         // Apply what the caller asked for before the dialog is shown, otherwise

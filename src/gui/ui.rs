@@ -54,11 +54,12 @@ impl Ui {
     }
 
     pub fn init_gtk(&self) {
-        if let Err(e) = gtk4::init() {
-            tracing::error!("Failed to initialize GTK: {e}");
+        if let Err(e) = libadwaita::init() {
+            tracing::error!("Failed to initialize libadwaita: {e}");
             process::exit(1);
         }
-        glib::set_prgname(Some("xdg-desktop-portal-gtk4"));
+        glib::set_prgname(Some("XDGPortaLL"));
+        crate::gui::theme::apply_crystal_glass_theme();
         crate::gui::theme::watch_user_theme();
     }
 

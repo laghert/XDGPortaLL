@@ -1,0 +1,6 @@
+[Desktop Entry]
+Type=Application
+Name=XDGPortaLL
+Icon=system-file-manager
+Exec=@libexecdir@/XDGPortaLL
+NoDisplay=true

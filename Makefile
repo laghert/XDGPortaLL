@@ -1,7 +1,7 @@
 .DEFAULT_GOAL := all
 
-APPID := org.freedesktop.impl.portal.desktop.gtk4
-NAME := xdg-desktop-portal-gtk4
+APPID := org.freedesktop.impl.portal.desktop.xdgportall
+NAME := XDGPortaLL
 
 # Installation directories.
 # Override PREFIX to relocate the entire installation.
@@ -56,7 +56,7 @@ GEN_DIR := $(CARGO_TARGET_DIR)/generated
 DBUS_SERVICE_IN := data/$(APPID).service.in
 SYSTEMD_SERVICE_IN := data/$(NAME).service.in
 DESKTOP_IN := data/$(NAME).desktop.in
-PORTAL_DATA := data/gtk4.portal
+PORTAL_DATA := data/xdgportall.portal
 
 DBUS_SERVICE_GEN := $(GEN_DIR)/$(APPID).service
 SYSTEMD_SERVICE_GEN := $(GEN_DIR)/$(NAME).service
@@ -115,6 +115,6 @@ install-data: generate-data
 	$(INSTALL) -Dm0644 "$(DBUS_SERVICE_GEN)" "$(DESTDIR)$(DBUS_SERVICE_DIR)/$(APPID).service"
 	$(INSTALL) -Dm0644 "$(SYSTEMD_SERVICE_GEN)" "$(DESTDIR)$(SYSTEMD_USER_UNIT_DIR)/$(NAME).service"
 	$(INSTALL) -Dm0644 "$(DESKTOP_GEN)" "$(DESTDIR)$(APPLICATIONS_DIR)/$(NAME).desktop"
-	$(INSTALL) -Dm0644 "$(PORTAL_DATA)" "$(DESTDIR)$(PORTAL_DIR)/gtk4.portal"
+	$(INSTALL) -Dm0644 "$(PORTAL_DATA)" "$(DESTDIR)$(PORTAL_DIR)/xdgportall.portal"
 
 install: install-bin install-data

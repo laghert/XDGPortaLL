@@ -1,0 +1,8 @@
+[Unit]
+Description=XDGPortaLL - CrystalDE GTK4 Portal Service
+After=graphical-session.target
+
+[Service]
+Type=dbus
+BusName=org.freedesktop.impl.portal.desktop.xdgportall
+ExecStart=@libexecdir@/XDGPortaLL

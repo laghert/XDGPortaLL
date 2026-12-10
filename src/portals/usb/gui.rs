@@ -67,10 +67,12 @@ impl UsbUi {
             .vscrollbar_policy(PolicyType::Automatic)
             .vexpand(true)
             .build();
+        scrolled_window.add_css_class("crystal-glass-scroll");
         dialog.content_area.append(&scrolled_window);
 
         let list_box = ListBox::new();
         list_box.set_selection_mode(SelectionMode::None);
+        list_box.add_css_class("crystal-glass-list");
         scrolled_window.set_child(Some(&list_box));
 
         let checks: Rc<Vec<CheckButton>> =

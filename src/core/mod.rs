@@ -64,7 +64,7 @@ pub mod response;
 pub mod session;
 pub mod session_manager;
 
-const NAME: &str = "org.freedesktop.impl.portal.desktop.gtk4";
+const NAME: &str = "org.freedesktop.impl.portal.desktop.xdgportall";
 pub(crate) const DBUS_PATH: &str = "/org/freedesktop/portal/desktop";
 
 #[derive(Debug, Error)]
