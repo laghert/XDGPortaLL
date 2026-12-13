@@ -1,8 +1,11 @@
-# xdg-desktop-portal-gtk4
+# XDGPortaLL
 
-A GTK4-based backend for [xdg-desktop-portal](https://github.com/flatpak/xdg-desktop-portal).
+**CrystalDE's Liquid Glass GTK4 backend for [xdg-desktop-portal](https://github.com/flatpak/xdg-desktop-portal)** — forked from [`xdg-desktop-portal-gtk4`](https://github.com/JohnRTitor/xdg-desktop-portal-gtk4).
 
-Enables sandboxed applications (like Flatpaks and Snaps) to securely interact with the host system, providing native GTK4 dialogs for file picking, app choosing, and more. Use this as your primary portal backend on Wayland compositors (like Sway, Hyprland) or X11 to benefit from modern GTK4 features like updated UI elements and native file picker thumbnails.
+Enables sandboxed applications (like Flatpaks and Snaps) to securely interact with the host system, providing native GTK4 dialogs with **CrystalDE Liquid Glass** styling, live `~/.config/crystalde/config.toml` & `~/.config/gtk-4.0/gtk.css` theme reload, and a redesigned `FileChooser` experience. Use `xdgportall` as your primary portal backend on Wayland compositors (`llwm`, Wayfire, Sway, Hyprland) or X11.
+
+> [!NOTE]
+> See **[docs/CRYSTALDE-GLASS.md](./docs/CRYSTALDE-GLASS.md)** for details on Liquid Glass live theming, `xdgportall.portal`, and CrystalDE integration.
 
 ![Native GTK4 file chooser with thumbnails](./static/screenshots/file-chooser-open.png)
 
@@ -88,11 +91,11 @@ nix develop # For a configured development shell
 
 ## Configuration
 
-To make your compositor use this backend, configure `xdg-desktop-portal`. Create or edit `~/.config/xdg-desktop-portal/portals.conf`:
+To make your compositor use this backend, configure `xdg-desktop-portal`. Create or edit `~/.config/xdg-desktop-portal/portals.conf` (or `crystalde-portals.conf` for CrystalDE):
 
 ```ini
 [preferred]
-default=gtk4
+default=xdgportall;gtk
 ```
 
 To only use it for specific portals (like the FileChooser), while keeping another backend as default:
@@ -100,7 +103,7 @@ To only use it for specific portals (like the FileChooser), while keeping anothe
 ```ini
 [preferred]
 default=hyprland
-org.freedesktop.impl.portal.FileChooser=gtk4
+org.freedesktop.impl.portal.FileChooser=xdgportall
 ```
 
 Apply the changes:
