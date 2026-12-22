@@ -51,14 +51,17 @@ pub fn setup_window<W: IsA<Window> + IsA<Widget>>(
     match identifier {
         WindowIdentifier::Wayland(handle) => {
             if is_wayland_display {
-                if wayfire_socket_path().is_some() {
-                    tracing::info!(
-                        "Wayfire detected; keeping portal dialog unparented so it can raise above parent"
-                    );
-                } else {
-                    window.realize();
-                    set_wayland_parent(window.upcast_ref::<Widget>(), &handle);
-                }
+                // Ustawiaj transient parent także na Wayfire/llwm: kompozytor
+                // raportuje go w `list-views`, więc shell może przypisać dialog
+                // do aplikacji, która go otworzyła. Robimy to po zmapowaniu,
+                // bo wcześniej kompozytor nie ma jeszcze obiektu view rodzica.
+                window.realize();
+                let pending = std::cell::Cell::new(true);
+                window.connect_map(move |w| {
+                    if pending.replace(false) {
+                        set_wayland_parent(w.upcast_ref::<Widget>(), &handle);
+                    }
+                });
             } else {
                 tracing::debug!(
                     "Wayland parent handle provided but portal is not running on Wayland."
@@ -197,16 +200,12 @@ fn raise_xdgportall_in_wayfire() {
     for id in ids {
         let r1 = wayfire_ipc_call(
             &sock,
-            &format!(r#"{{"method":"wm-actions/set-always-on-top","data":{{"id":{id},"state":true}}}}"#),
+            &format!(r#"{{"method":"wm-actions/bring-to-front","data":{{"id":{id}}}}}"#),
         );
         let r2 = wayfire_ipc_call(
             &sock,
-            &format!(r#"{{"method":"wm-actions/bring-to-front","data":{{"id":{id}}}}}"#),
-        );
-        let r3 = wayfire_ipc_call(
-            &sock,
             &format!(r#"{{"method":"window-rules/focus-view","data":{{"id":{id}}}}}"#),
         );
-        tracing::info!(id, ?r1, ?r2, ?r3, "Wayfire IPC raise result");
+        tracing::info!(id, ?r1, ?r2, "Wayfire IPC raise result");
     }
 }
