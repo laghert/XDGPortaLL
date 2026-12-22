@@ -200,16 +200,12 @@ fn raise_xdgportall_in_wayfire() {
     for id in ids {
         let r1 = wayfire_ipc_call(
             &sock,
-            &format!(r#"{{"method":"wm-actions/set-always-on-top","data":{{"id":{id},"state":true}}}}"#),
+            &format!(r#"{{"method":"wm-actions/bring-to-front","data":{{"id":{id}}}}}"#),
         );
         let r2 = wayfire_ipc_call(
             &sock,
-            &format!(r#"{{"method":"wm-actions/bring-to-front","data":{{"id":{id}}}}}"#),
-        );
-        let r3 = wayfire_ipc_call(
-            &sock,
             &format!(r#"{{"method":"window-rules/focus-view","data":{{"id":{id}}}}}"#),
         );
-        tracing::info!(id, ?r1, ?r2, ?r3, "Wayfire IPC raise result");
+        tracing::info!(id, ?r1, ?r2, "Wayfire IPC raise result");
     }
 }
