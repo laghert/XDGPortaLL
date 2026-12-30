@@ -1,13 +1,13 @@
 use {
     super::gui::{AccessUi, Choice as GuiChoice, ChoiceVariant},
     crate::{
-        core::{request::run_request, response::Response},
+        core::{caller, request::run_request, response::Response},
         gui::UiProxy,
     },
     serde::Deserialize,
     zbus::{
-        DeserializeDict, ObjectServer, OwnedObjectPath, SerializeDict, Type, fdo, interface,
-        message::Header,
+        Connection, DeserializeDict, ObjectServer, OwnedObjectPath, SerializeDict, Type, fdo,
+        interface, message::Header,
     },
 };
 
@@ -138,6 +138,7 @@ impl Access {
         subtitle: String,
         body: String,
         options: AccessDialogOptions,
+        #[zbus(connection)] conn: &Connection,
         #[zbus(object_server)] server: &ObjectServer,
     ) -> Result<Response<AccessResults>, fdo::Error> {
         // `Header::sender()` borrows from the message, which outlives this
@@ -147,6 +148,8 @@ impl Access {
             .sender()
             .ok_or_else(|| fdo::Error::Failed("Missing sender".into()))?
             .as_str();
+        let container = caller::resolve_container(conn, sender).await;
+        let subtitle = caller::label_subtitle(container.as_deref(), subtitle);
         // Run the request concurrently with a cancellation listener.
         // If the frontend calls `Close()` on the request object path, `run_request`
         // will return `Response::other()` and drop the future.

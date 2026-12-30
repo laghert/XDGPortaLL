@@ -51,14 +51,17 @@ pub fn setup_window<W: IsA<Window> + IsA<Widget>>(
     match identifier {
         WindowIdentifier::Wayland(handle) => {
             if is_wayland_display {
-                if wayfire_socket_path().is_some() {
-                    tracing::info!(
-                        "Wayfire detected; keeping portal dialog unparented so it can raise above parent"
-                    );
-                } else {
-                    window.realize();
-                    set_wayland_parent(window.upcast_ref::<Widget>(), &handle);
-                }
+                // Ustawiaj transient parent także na Wayfire/llwm: kompozytor
+                // raportuje go w `list-views`, więc shell może przypisać dialog
+                // do aplikacji, która go otworzyła. Robimy to po zmapowaniu,
+                // bo wcześniej kompozytor nie ma jeszcze obiektu view rodzica.
+                window.realize();
+                let pending = std::cell::Cell::new(true);
+                window.connect_map(move |w| {
+                    if pending.replace(false) {
+                        set_wayland_parent(w.upcast_ref::<Widget>(), &handle);
+                    }
+                });
             } else {
                 tracing::debug!(
                     "Wayland parent handle provided but portal is not running on Wayland."

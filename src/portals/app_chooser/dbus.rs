@@ -1,7 +1,7 @@
 use {
     super::gui::AppChooserUi,
     crate::{
-        core::{request::run_request, response::Response},
+        core::{caller, request::run_request, response::Response},
         gui::UiProxy,
         locking::UnpoisonedMutex,
     },
@@ -11,8 +11,8 @@ use {
     },
     tokio::sync::mpsc,
     zbus::{
-        DeserializeDict, ObjectServer, OwnedObjectPath, SerializeDict, Type, fdo, interface,
-        message::Header,
+        Connection, DeserializeDict, ObjectServer, OwnedObjectPath, SerializeDict, Type, fdo,
+        interface, message::Header,
     },
 };
 
@@ -87,6 +87,7 @@ impl AppChooser {
         parent_window: String,
         choices: Vec<String>,
         options: ChooseApplicationOptions,
+        container: Option<String>,
     ) -> Response<ChooseApplicationResults> {
         // Guard pattern: Ensures that the dialog is removed from the `active_dialogs` map
         // when this method exits, regardless of whether it returned successfully, was cancelled,
@@ -121,7 +122,10 @@ impl AppChooser {
             app_id,
             parent_window,
             activation_token: options.activation_token.clone(),
-            title: rust_i18n::t!("choose_an_application").into(),
+            title: caller::label_subtitle(
+                container.as_deref(),
+                rust_i18n::t!("choose_an_application").into(),
+            ),
             choices,
             filename: options.filename,
             content_type: options.content_type,
@@ -162,6 +166,7 @@ impl AppChooser {
         parent_window: String,
         choices: Vec<String>,
         options: ChooseApplicationOptions,
+        #[zbus(connection)] conn: &Connection,
         #[zbus(object_server)] server: &ObjectServer,
     ) -> Result<Response<ChooseApplicationResults>, fdo::Error> {
         // `Header::sender()` borrows from the message, which outlives this
@@ -171,13 +176,21 @@ impl AppChooser {
             .sender()
             .ok_or_else(|| fdo::Error::Failed("Missing sender".into()))?
             .as_str();
+        let container = caller::resolve_container(conn, sender).await;
         Ok(run_request(
             server,
             self.session_manager.clone(),
             &app_id,
             sender,
             handle.clone(),
-            self.choose_application_impl(handle, app_id.clone(), parent_window, choices, options),
+            self.choose_application_impl(
+                handle,
+                app_id.clone(),
+                parent_window,
+                choices,
+                options,
+                container,
+            ),
         )
         .await)
     }

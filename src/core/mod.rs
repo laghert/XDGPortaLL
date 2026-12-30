@@ -59,6 +59,7 @@ use crate::portals::settings::dbus::SettingsPortal;
 #[cfg(feature = "usb")]
 use crate::portals::usb::dbus::UsbPortal;
 
+pub mod caller;
 pub mod request;
 pub mod response;
 pub mod session;
