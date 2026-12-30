@@ -531,6 +531,19 @@ window.macos-finder-window .finder-save-label {{
     color: {fg_muted};
 }}
 
+window.macos-finder-window entry.finder-path-entry {{
+    min-height: 30px;
+    border-radius: 10px;
+    padding: 0 10px;
+    font-size: 13px;
+    background: {header_bg};
+    border: 1px solid {border_subtle};
+}}
+
+window.macos-finder-window entry.finder-path-entry:focus-within {{
+    border-color: {accent};
+}}
+
 window.macos-finder-window .finder-ro-check {{
     font-size: 0.90em;
     color: {fg_muted};

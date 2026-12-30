@@ -474,13 +474,13 @@ impl FileChooserUi {
         let up_btn = Button::from_icon_name("go-up-symbolic");
         up_btn.set_tooltip_text(Some("Parent Folder"));
 
-        let window_title = adw::WindowTitle::new(
-            initial_dir
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("/"),
-            &initial_dir.display().to_string(),
-        );
+        let path_entry = Entry::new();
+        path_entry.set_hexpand(true);
+        path_entry.set_text(&initial_dir.display().to_string());
+        path_entry.set_placeholder_text(Some("Ścieżka folderu… (Ctrl+L)"));
+        path_entry.set_tooltip_text(Some("Kliknij lub naciśnij Ctrl+L, aby wpisać, skopiować lub wkleić ścieżkę"));
+        path_entry.set_primary_icon_name(Some("folder-symbolic"));
+        path_entry.add_css_class("finder-path-entry");
 
         let search_toggle = ToggleButton::new();
         search_toggle.set_icon_name("edit-find-symbolic");
@@ -496,7 +496,7 @@ impl FileChooserUi {
         let content_header = adw::HeaderBar::new();
         content_header.set_show_start_title_buttons(false);
         content_header.set_show_end_title_buttons(true);
-        content_header.set_title_widget(Some(&window_title));
+        content_header.set_title_widget(Some(&path_entry));
         content_header.pack_start(&nav_box);
         content_header.pack_start(&up_btn);
         content_header.pack_end(&new_folder_btn);
@@ -609,7 +609,7 @@ impl FileChooserUi {
 
         let filename_entry: Option<Entry> = if self.save {
             let save_row = GtkBox::new(Orientation::Horizontal, 10);
-            let save_lbl = Label::new(Some("Save As:"));
+            let save_lbl = Label::new(Some("Zapisz jako:"));
             save_lbl.add_css_class("finder-save-label");
             let entry = Entry::new();
             entry.set_hexpand(true);
@@ -691,7 +691,7 @@ impl FileChooserUi {
             let back_btn = back_btn.clone();
             let fwd_btn = fwd_btn.clone();
             let up_btn = up_btn.clone();
-            let window_title = window_title.clone();
+            let path_entry = path_entry.clone();
             let search_entry = search_entry.clone();
             move |new_path: PathBuf, record_history: bool| {
                 if !new_path.is_dir() {
@@ -707,13 +707,8 @@ impl FileChooserUi {
                 }
                 *current_dir.borrow_mut() = new_path.clone();
                 dir_list.set_file(Some(&gio::File::for_path(&new_path)));
-                let title_str = new_path
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or("/");
-                window_title.set_title(title_str);
-                window_title.set_subtitle(&new_path.display().to_string());
+                let _ = new_path.file_name();
+                path_entry.set_text(&new_path.display().to_string());
                 back_btn.set_sensitive(!history_back.borrow().is_empty());
                 fwd_btn.set_sensitive(!history_fwd.borrow().is_empty());
                 up_btn.set_sensitive(new_path.parent().is_some());
@@ -722,6 +717,30 @@ impl FileChooserUi {
                 }
             }
         });
+
+        // Klikalne pole ścieżki: Enter nawiguje bezpośrednio (obsługuje `~`, kopiowanie i wklejanie).
+        {
+            let nav = navigate_to.clone();
+            let current_dir = current_dir.clone();
+            path_entry.connect_activate(move |entry| {
+                let raw = entry.text().trim().to_owned();
+                if raw.is_empty() {
+                    return;
+                }
+                let expanded = if raw == "~" {
+                    glib::home_dir()
+                } else if let Some(rest) = raw.strip_prefix("~/") {
+                    glib::home_dir().join(rest)
+                } else {
+                    PathBuf::from(&raw)
+                };
+                if expanded.is_dir() {
+                    nav(expanded, true);
+                } else {
+                    entry.set_text(&current_dir.borrow().display().to_string());
+                }
+            });
+        }
 
         // Sidebar selection
         {
@@ -1037,12 +1056,18 @@ impl FileChooserUi {
             let c = complete.clone();
             let search_toggle = search_toggle.clone();
             let search_entry = search_entry.clone();
+            let path_entry = path_entry.clone();
             let hidden_toggle = hidden_toggle.clone();
             let current_dir = current_dir.clone();
             let nav = navigate_to.clone();
             key_ctrl.connect_key_pressed(move |_, key, _, mods| {
                 if key == gdk::Key::Escape {
                     c(false);
+                    return glib::Propagation::Stop;
+                }
+                if mods.contains(gdk::ModifierType::CONTROL_MASK) && (key == gdk::Key::l || key == gdk::Key::L) {
+                    path_entry.grab_focus();
+                    path_entry.select_region(0, -1);
                     return glib::Propagation::Stop;
                 }
                 if mods.contains(gdk::ModifierType::CONTROL_MASK) && key == gdk::Key::f {
