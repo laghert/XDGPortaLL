@@ -6,5 +6,3 @@ After=graphical-session.target
 Type=dbus
 BusName=org.freedesktop.impl.portal.desktop.xdgportall
 ExecStart=@libexecdir@/XDGPortaLL
-# Okna portalu są małe: rysowanie bez GPU oszczędza ok. 90 MB pamięci w tle.
-Environment=GSK_RENDERER=cairo
