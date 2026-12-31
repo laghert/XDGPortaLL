@@ -54,34 +54,51 @@ impl AppChooserUi {
         mut update_receiver: mpsc::Receiver<Vec<String>>,
     ) {
         let dialog = crate::gui::dialog::CustomDialog::new(&self.title, true);
+        dialog.window.set_default_width(440);
+        dialog.window.set_default_height(540);
 
         let cancel_button = Button::with_label(&t!("cancel_action"));
+        cancel_button.add_css_class("cl-btn");
         let ok_button = Button::with_label(&t!("open_action"));
+        ok_button.add_css_class("cl-btn");
+        ok_button.add_css_class("primary");
         ok_button.set_sensitive(false);
-        ok_button.add_css_class("suggested-action");
 
         dialog.action_area.append(&cancel_button);
         dialog.action_area.append(&ok_button);
 
-        let label_text = if let Some(ref filename) = self.filename {
-            t!("select_application_to_open_file", filename = filename)
+        let (hero_title, hero_sub): (String, String) = if let Some(ref filename) = self.filename {
+            (
+                format!("Otwórz „{filename}”"),
+                "Wybierz program, który ma otworzyć ten plik.".to_owned(),
+            )
         } else {
-            t!("select_application_to_open")
+            (
+                "Wybierz program".to_owned(),
+                "Wybierz program do otwarcia tego elementu.".to_owned(),
+            )
         };
-        let label = Label::new(Some(&*label_text));
-        dialog.content_area.append(&label);
+        let hero_tile = crate::gui::icons::tile(crate::gui::icons::Glyph::File, "orange", 52);
+        dialog
+            .content_area
+            .append(&crate::gui::dialog::hero(&hero_tile, &hero_title, &hero_sub));
+
+        let card = GtkBox::new(Orientation::Vertical, 0);
+        card.add_css_class("cl-group");
+        card.set_vexpand(true);
 
         let scrolled_window = ScrolledWindow::builder()
             .hscrollbar_policy(PolicyType::Never)
             .vscrollbar_policy(PolicyType::Automatic)
             .vexpand(true)
             .build();
-        scrolled_window.add_css_class("crystal-glass-scroll");
-        dialog.content_area.append(&scrolled_window);
+        scrolled_window.add_css_class("cl-clean-scroll");
+        card.append(&scrolled_window);
+        dialog.content_area.append(&card);
 
         let list_box = ListBox::new();
         list_box.set_selection_mode(SelectionMode::Single);
-        list_box.add_css_class("crystal-glass-list");
+        list_box.add_css_class("cl-list");
         scrolled_window.set_child(Some(&list_box));
 
         let all_apps = AppInfo::all();
@@ -109,6 +126,11 @@ impl AppChooserUi {
                 ok_button.set_sensitive(row.is_some());
             }
         ));
+
+        // Pierwsza propozycja jest od razu zaznaczona: wystarczy „Otwórz”.
+        if !self.choices.is_empty() {
+            list_box.select_row(list_box.row_at_index(0).as_ref());
+        }
 
         let list_box_clone = list_box.clone();
 
@@ -203,7 +225,11 @@ struct AppRow {
 /// `.desktop` file more than once (for example from two `XDG_DATA_DIRS`), and
 /// the caller returns one choice.
 fn select_rows<T>(entries: &[(T, AppRow)], choices: &[String]) -> Vec<usize> {
-    let wanted: HashSet<&str> = choices.iter().map(String::as_str).collect();
+    // Portal nadrzędny podaje id bez końcówki „.desktop”, a GIO z nią.
+    fn bare(id: &str) -> &str {
+        id.strip_suffix(".desktop").unwrap_or(id)
+    }
+    let wanted: HashSet<&str> = choices.iter().map(|c| bare(c)).collect();
     let mut seen: HashSet<&str> = HashSet::with_capacity(entries.len());
 
     // One pass: filter by the frontend's choices and drop repeated ids,
@@ -212,7 +238,7 @@ fn select_rows<T>(entries: &[(T, AppRow)], choices: &[String]) -> Vec<usize> {
     let mut selected: Vec<usize> = (0..entries.len())
         .filter(|&i| {
             let id = entries[i].1.id.as_str();
-            (choices.is_empty() || wanted.contains(id)) && seen.insert(id)
+            (choices.is_empty() || wanted.contains(bare(id))) && seen.insert(id)
         })
         .collect();
 
@@ -279,22 +305,32 @@ fn populate_list_box(
         })
         .collect();
 
+    let mut seen_names = HashSet::<String>::new();
     for i in select_rows(&entries, choices) {
         let (app, row) = &entries[i];
+        if !seen_names.insert(row.name.to_string()) {
+            continue;
+        }
         let list_row = ListBoxRow::new();
-        let hbox = GtkBox::new(Orientation::Horizontal, crate::gui::DEFAULT_SPACING);
-        hbox.set_margin_top(crate::gui::SMALL_MARGIN);
-        hbox.set_margin_bottom(crate::gui::SMALL_MARGIN);
-        hbox.set_margin_start(crate::gui::SMALL_MARGIN);
-        hbox.set_margin_end(crate::gui::SMALL_MARGIN);
+        let hbox = GtkBox::new(Orientation::Horizontal, 12);
+        hbox.set_valign(Align::Center);
+        hbox.set_margin_top(4);
+        hbox.set_margin_bottom(4);
 
         if let Some(icon) = app.icon() {
             let image = Image::from_gicon(&icon);
             image.set_pixel_size(32);
             hbox.append(&image);
+        } else {
+            hbox.append(&crate::gui::icons::tile(
+                crate::gui::icons::Glyph::AppGrid,
+                "blue",
+                32,
+            ));
         }
 
         let name_label = Label::new(Some(row.name.as_str()));
+        name_label.add_css_class("cl-name");
         name_label.set_halign(Align::Start);
         hbox.append(&name_label);
 
@@ -351,6 +387,12 @@ mod tests {
         let rows = entries(&[]);
         assert!(select_rows(&rows, &[]).is_empty());
         assert!(select_rows(&rows, &choices(&["a.desktop"])).is_empty());
+    }
+
+    #[test]
+    fn choices_without_suffix_match_desktop_ids() {
+        let rows = entries(&[("a.desktop", "A"), ("b.desktop", "B")]);
+        assert_eq!(select_rows(&rows, &choices(&["b"])), vec![1]);
     }
 
     #[test]

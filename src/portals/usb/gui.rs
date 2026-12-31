@@ -48,31 +48,45 @@ impl UsbUi {
         context: MainContext,
         close_on_close: OneshotReceiver<()>,
     ) {
-        let dialog = crate::gui::dialog::CustomDialog::new(&t!("allow_usb_access"), true);
+        let dialog = crate::gui::dialog::CustomDialog::new("Dostęp do urządzeń USB", true);
+        dialog.window.set_default_width(440);
+        dialog.window.set_default_height(310);
 
         let cancel_button = Button::with_label(&t!("cancel_action"));
+        cancel_button.add_css_class("cl-btn");
         let ok_button = Button::with_label(&t!("allow_action"));
+        ok_button.add_css_class("cl-btn");
+        ok_button.add_css_class("primary");
         ok_button.set_sensitive(false);
-        ok_button.add_css_class("suggested-action");
 
         dialog.action_area.append(&cancel_button);
         dialog.action_area.append(&ok_button);
 
-        let label_text = t!("wants_to_access_usb_devices", app_id = self.app_id);
-        let label = Label::builder().label(&*label_text).wrap(true).build();
-        dialog.content_area.append(&label);
+        let hero_tile = crate::gui::icons::tile(crate::gui::icons::Glyph::Usb, "orange", 52);
+        let hero_sub = "Wybierz, które urządzenia może zobaczyć ten program.";
+        dialog.content_area.append(&crate::gui::dialog::hero(
+            &hero_tile,
+            "Dostęp do urządzenia USB",
+            hero_sub,
+        ));
+
+        let card = GtkBox::new(Orientation::Vertical, 0);
+        card.add_css_class("cl-group");
+        card.set_overflow(gtk4::Overflow::Hidden);
 
         let scrolled_window = ScrolledWindow::builder()
             .hscrollbar_policy(PolicyType::Never)
             .vscrollbar_policy(PolicyType::Automatic)
-            .vexpand(true)
+            .propagate_natural_height(true)
+            .max_content_height(240)
             .build();
-        scrolled_window.add_css_class("crystal-glass-scroll");
-        dialog.content_area.append(&scrolled_window);
+        scrolled_window.add_css_class("cl-clean-scroll");
+        card.append(&scrolled_window);
+        dialog.content_area.append(&card);
 
         let list_box = ListBox::new();
         list_box.set_selection_mode(SelectionMode::None);
-        list_box.add_css_class("crystal-glass-list");
+        list_box.add_css_class("cl-list");
         scrolled_window.set_child(Some(&list_box));
 
         let checks: Rc<Vec<CheckButton>> =
@@ -83,39 +97,40 @@ impl UsbUi {
 
         for (i, device) in self.devices.iter().enumerate() {
             let row = ListBoxRow::new();
-            let hbox = GtkBox::new(Orientation::Horizontal, crate::gui::DEFAULT_SPACING);
-            hbox.set_margin_top(crate::gui::SMALL_MARGIN);
-            hbox.set_margin_bottom(crate::gui::SMALL_MARGIN);
-            hbox.set_margin_start(crate::gui::SMALL_MARGIN);
-            hbox.set_margin_end(crate::gui::SMALL_MARGIN);
+            let hbox = GtkBox::new(Orientation::Horizontal, 12);
+            hbox.set_valign(Align::Center);
+            hbox.set_margin_top(4);
+            hbox.set_margin_bottom(4);
 
-            let check = &checks[i];
-            hbox.append(check);
+            let dev_tile = crate::gui::icons::tile(crate::gui::icons::Glyph::Camera, "gray", 32);
+            hbox.append(&dev_tile);
 
-            let vbox = GtkBox::new(Orientation::Vertical, 4);
+            let vbox = GtkBox::new(Orientation::Vertical, 2);
+            vbox.set_hexpand(true);
+            vbox.set_valign(Align::Center);
             let title_label = Label::builder()
                 .label(&device.title)
                 .halign(Align::Start)
                 .build();
+            title_label.add_css_class("cl-name");
             let subtitle_label = Label::builder()
                 .label(&device.subtitle)
                 .halign(Align::Start)
                 .build();
-            subtitle_label.add_css_class("dim-label");
+            subtitle_label.add_css_class("cl-dim");
 
             vbox.append(&title_label);
             vbox.append(&subtitle_label);
+            hbox.append(&vbox);
 
             if let Some(serial) = &device.serial {
-                let serial_label = Label::builder()
-                    .label(format!("SN: {serial}"))
-                    .halign(Align::Start)
-                    .build();
-                serial_label.add_css_class("dim-label");
-                vbox.append(&serial_label);
+                row.set_tooltip_text(Some(&format!("Numer seryjny: {serial}")));
             }
 
-            hbox.append(&vbox);
+            let check = &checks[i];
+            check.set_valign(Align::Center);
+            hbox.append(check);
+
             row.set_child(Some(&hbox));
             list_box.append(&row);
 

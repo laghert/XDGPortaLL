@@ -55,39 +55,63 @@ impl AccountUi {
         let dialog = crate::gui::dialog::CustomDialog::new(&title, true);
 
         let cancel_button = Button::with_label(&t!("deny_action"));
+        cancel_button.add_css_class("cl-btn");
         let ok_button = Button::with_label(&t!("share_action"));
-        ok_button.add_css_class("suggested-action");
+        ok_button.add_css_class("cl-btn");
+        ok_button.add_css_class("primary");
 
         dialog.action_area.append(&cancel_button);
         dialog.action_area.append(&ok_button);
 
-        let subtitle_lbl = Label::new(Some(&subtitle));
-        subtitle_lbl.add_css_class("title-2");
-        subtitle_lbl.set_halign(Align::Start);
-        dialog.content_area.append(&subtitle_lbl);
-
-        let hbox = GtkBox::new(Orientation::Horizontal, crate::gui::DEFAULT_SPACING);
-        hbox.set_margin_top(crate::gui::ELEMENT_MARGIN);
-        dialog.content_area.append(&hbox);
-
-        let image = if !self.icon_file.is_empty() && Path::new(&self.icon_file).exists() {
-            Image::from_file(&self.icon_file)
+        let lead_tile = if !self.icon_file.is_empty() && Path::new(&self.icon_file).exists() {
+            let image = Image::from_file(&self.icon_file);
+            image.set_pixel_size(56);
+            let wrap = GtkBox::new(Orientation::Vertical, 0);
+            wrap.set_halign(Align::Center);
+            wrap.set_valign(Align::Center);
+            wrap.append(&image);
+            wrap
         } else {
-            Image::from_icon_name("avatar-default")
+            crate::gui::icons::tile(crate::gui::icons::Glyph::User, "blue", 56)
         };
-        image.set_pixel_size(64);
-        hbox.append(&image);
+        dialog
+            .content_area
+            .append(&crate::gui::dialog::hero(&lead_tile, &title, &subtitle));
 
-        let vbox = GtkBox::new(Orientation::Vertical, 6);
-        hbox.append(&vbox);
+        let card = GtkBox::new(Orientation::Vertical, 0);
+        card.add_css_class("cl-group");
 
+        let real_row = GtkBox::new(Orientation::Vertical, 4);
+        real_row.set_margin_top(10);
+        real_row.set_margin_bottom(10);
+        real_row.set_margin_start(14);
+        real_row.set_margin_end(14);
+        let real_lbl = Label::new(Some("Imię i nazwisko"));
+        real_lbl.set_xalign(0.0);
+        real_lbl.add_css_class("cl-dim");
         let real_name_entry = Entry::new();
+        real_name_entry.add_css_class("cl-field");
         real_name_entry.set_text(&self.real_name);
-        vbox.append(&real_name_entry);
+        real_row.append(&real_lbl);
+        real_row.append(&real_name_entry);
 
+        let user_row = GtkBox::new(Orientation::Vertical, 4);
+        user_row.set_margin_top(10);
+        user_row.set_margin_bottom(12);
+        user_row.set_margin_start(14);
+        user_row.set_margin_end(14);
+        let user_lbl = Label::new(Some("Nazwa użytkownika"));
+        user_lbl.set_xalign(0.0);
+        user_lbl.add_css_class("cl-dim");
         let user_name_entry = Entry::new();
+        user_name_entry.add_css_class("cl-field");
         user_name_entry.set_text(&self.user_name);
-        vbox.append(&user_name_entry);
+        user_row.append(&user_lbl);
+        user_row.append(&user_name_entry);
+
+        card.append(&real_row);
+        card.append(&user_row);
+        dialog.content_area.append(&card);
 
         // `self` is owned and `icon_file` is not read again below, so move it
         // out rather than cloning. The later uses only touch `parent_window`

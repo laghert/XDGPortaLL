@@ -115,6 +115,8 @@ impl AccessUi {
         // We use our CustomDialog which wraps a standard GtkWindow instead of a GtkDialog.
         // GtkDialog is deprecated in GTK4.
         let dialog = crate::gui::dialog::CustomDialog::new(&self.title, self.modal);
+        // Wysokość z treści: krótkie pytanie nie potrzebuje pustego pola.
+        dialog.window.set_default_height(-1);
 
         let deny_label = self
             .deny_label
@@ -124,27 +126,23 @@ impl AccessUi {
             .unwrap_or_else(|| t!("grant_access_action").into());
 
         let deny_btn = Button::with_label(&deny_label);
+        deny_btn.add_css_class("cl-btn");
         let grant_btn = Button::with_label(&grant_label);
-        grant_btn.add_css_class("suggested-action");
+        grant_btn.add_css_class("cl-btn");
+        grant_btn.add_css_class("primary");
 
         dialog.action_area.append(&deny_btn);
         dialog.action_area.append(&grant_btn);
 
-        if !self.subtitle.is_empty() {
-            let subtitle_lbl = Label::new(Some(&self.subtitle));
-            subtitle_lbl.add_css_class("title-2");
-            subtitle_lbl.set_halign(Align::Start);
-            dialog.content_area.append(&subtitle_lbl);
-        }
-
-        if !self.body.is_empty() {
-            let body_label = Label::new(Some(&self.body));
-            body_label.set_halign(Align::Start);
-            body_label.set_margin_top(crate::gui::ELEMENT_MARGIN);
-            body_label.set_wrap(true);
-            body_label.set_max_width_chars(crate::gui::LABEL_MAX_WIDTH_CHARS);
-            dialog.content_area.append(&body_label);
-        }
+        let hero_title = if !self.subtitle.is_empty() {
+            self.subtitle.as_str()
+        } else {
+            self.title.as_str()
+        };
+        let hero_tile = crate::gui::icons::tile(crate::gui::icons::Glyph::Lock, "blue", 52);
+        dialog
+            .content_area
+            .append(&crate::gui::dialog::hero(&hero_tile, hero_title, &self.body));
 
         let mut boolean_choices = Vec::new();
         let mut radio_choices = Vec::new();
@@ -156,30 +154,39 @@ impl AccessUi {
         // `run_impl` owns `self`, and the choice IDs are needed again inside
         // `'static` GTK signal closures. Taking the list consumes the IDs instead
         // of cloning each one while the originals are still alive.
-        if let Some(choices) = mem::take(&mut self.choices) {
+        if let Some(choices) = mem::take(&mut self.choices)
+            && !choices.is_empty()
+        {
+            let card = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+            card.add_css_class("cl-group");
+            let mut rows: Vec<gtk4::Box> = Vec::new();
+
             for choice in choices {
                 if choice.variants.is_empty() {
-                    let button = CheckButton::with_label(&choice.label);
-                    button.set_margin_top(crate::gui::ELEMENT_MARGIN);
+                    let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 12);
+                    row.add_css_class("cl-row");
+                    row.add_css_class("cl-slim");
+                    let lbl = Label::new(Some(&choice.label));
+                    lbl.add_css_class("cl-name");
+                    lbl.set_hexpand(true);
+                    lbl.set_xalign(0.0);
+                    let sw = gtk4::Switch::new();
+                    sw.set_valign(Align::Center);
                     if choice.default == "true" {
-                        button.set_active(true);
+                        sw.set_active(true);
                     }
-                    dialog.content_area.append(&button);
-                    boolean_choices.push((choice.id, button));
+                    row.append(&lbl);
+                    row.append(&sw);
+                    rows.push(row);
+                    boolean_choices.push((choice.id, sw));
                 } else {
-                    let label = Label::new(Some(&choice.label));
-                    label.set_halign(Align::Start);
-                    label.set_margin_top(crate::gui::ELEMENT_MARGIN);
-                    label.add_css_class("dim-label");
-                    dialog.content_area.append(&label);
-
                     let mut group = None::<CheckButton>;
                     let mut variants_for_choice = Vec::new();
 
-                    // Iterate the variants by value: `choice` is consumed below
-                    // anyway, and `variant.id` can then be moved into the result
-                    // tuple instead of paying for a clone per radio button.
                     for variant in choice.variants {
+                        let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 12);
+                        row.add_css_class("cl-row");
+                        row.add_css_class("cl-slim");
                         let radio = if let Some(ref g) = group {
                             CheckButton::builder()
                                 .label(&variant.label)
@@ -188,28 +195,31 @@ impl AccessUi {
                         } else {
                             CheckButton::builder().label(&variant.label).build()
                         };
-
+                        radio.set_hexpand(true);
                         if group.is_none() {
                             group = Some(radio.clone());
                         }
-
                         if choice.default == variant.id {
                             radio.set_active(true);
                         }
-
-                        dialog.content_area.append(&radio);
+                        row.append(&radio);
+                        rows.push(row);
                         variants_for_choice.push((variant.id, radio));
                     }
                     radio_choices.push((choice.id, variants_for_choice));
                 }
             }
+
+            if let Some(last) = rows.last() {
+                last.add_css_class("last");
+            }
+            for r in rows {
+                card.append(&r);
+            }
+            dialog.content_area.append(&card);
         }
 
-        if let Some(icon) = &self.icon {
-            let image = Image::from_icon_name(icon);
-            image.set_pixel_size(48);
-            dialog.content_area.prepend(&image);
-        }
+        let _ = Image::new();
 
         let window = dialog.window.clone();
 

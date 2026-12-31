@@ -22,6 +22,8 @@ pub mod notification;
 // in gtk4-rs, so the print portal cannot be built on other targets.
 #[cfg(all(feature = "print", target_os = "linux"))]
 pub mod print;
+#[cfg(feature = "screen_cast")]
+pub mod screen_cast;
 #[cfg(feature = "settings")]
 pub mod settings;
 #[cfg(feature = "usb")]

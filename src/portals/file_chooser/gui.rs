@@ -4,7 +4,7 @@ use {
         Align, Box as GtkBox, Button, CheckButton, CustomFilter, CustomSorter, DirectoryList,
         DropDown, Entry, EventControllerKey, FileFilter, FilterChange, FilterListModel, Image,
         Label, ListBox, ListBoxRow, ListItem, ListView, MultiSelection, Ordering, Orientation,
-        Popover, RecentData, RecentManager, ScrolledWindow, SearchBar, SearchEntry, SelectionModel,
+        PolicyType, Popover, RecentData, RecentManager, ScrolledWindow, SearchBar, SearchEntry, SelectionModel,
         SignalListItemFactory, SingleSelection, SortListModel, SorterChange, StringList,
         ToggleButton, gdk,
         gio::{self, prelude::ListModelExt},
@@ -16,7 +16,7 @@ use {
         },
     },
     libadwaita as adw,
-    libadwaita::prelude::{AdwDialogExt, AdwWindowExt, AlertDialogExt},
+    libadwaita::prelude::{AdwDialogExt, AlertDialogExt},
     rust_i18n::t,
     std::{
         borrow::Cow,
@@ -107,44 +107,48 @@ pub fn effective_filters<'a>(
 #[derive(Clone)]
 struct SidebarPlace {
     label: String,
-    icon: &'static str,
+    glyph: crate::gui::icons::Glyph,
+    color: &'static str,
     path: PathBuf,
 }
 
 fn collect_sidebar_places() -> Vec<SidebarPlace> {
+    use crate::gui::icons::Glyph;
+
     let mut places = Vec::new();
     let home = glib::home_dir();
 
     places.push(SidebarPlace {
-        label: "Home".into(),
-        icon: "user-home",
+        label: "Domowy".into(),
+        glyph: Glyph::Home,
+        color: "blue",
         path: home.clone(),
     });
 
     let specials = [
-        (glib::UserDirectory::Desktop, "Desktop", "user-desktop"),
-        (glib::UserDirectory::Documents, "Documents", "folder-documents"),
-        (glib::UserDirectory::Downloads, "Downloads", "folder-download"),
-        (glib::UserDirectory::Pictures, "Pictures", "folder-pictures"),
-        (glib::UserDirectory::Music, "Music", "folder-music"),
-        (glib::UserDirectory::Videos, "Videos", "folder-videos"),
+        (glib::UserDirectory::Desktop, "Pulpit", Glyph::Desktop, "violet"),
+        (glib::UserDirectory::Documents, "Dokumenty", Glyph::Documents, "orange"),
+        (glib::UserDirectory::Downloads, "Pobrane", Glyph::Downloads, "green"),
+        (glib::UserDirectory::Pictures, "Obrazy", Glyph::Pictures, "violet"),
+        (glib::UserDirectory::Music, "Muzyka", Glyph::Music, "orange"),
+        (glib::UserDirectory::Videos, "Wideo", Glyph::Videos, "blue"),
     ];
 
-    for (dir_type, fallback_name, icon) in specials {
+    for (dir_type, polish_name, glyph, color) in specials {
         if let Some(path) = glib::user_special_dir(dir_type)
             && path.exists()
             && !places.iter().any(|p| p.path == path)
         {
-            let label = path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or(fallback_name)
-                .to_owned();
-            places.push(SidebarPlace { label, icon, path });
+            places.push(SidebarPlace {
+                label: polish_name.to_owned(),
+                glyph,
+                color,
+                path,
+            });
         }
     }
 
-    // Include user GTK bookmarks if available
+    // Zakładki GTK użytkownika (jeśli istnieją)
     let bookmarks_path = glib::user_config_dir().join("gtk-3.0/bookmarks");
     if let Ok(contents) = fs::read_to_string(&bookmarks_path) {
         for line in contents.lines() {
@@ -172,7 +176,8 @@ fn collect_sidebar_places() -> Vec<SidebarPlace> {
                     .unwrap_or_else(|| path.display().to_string());
                 places.push(SidebarPlace {
                     label,
-                    icon: "folder",
+                    glyph: Glyph::Folder,
+                    color: "blue",
                     path,
                 });
             }
@@ -180,8 +185,9 @@ fn collect_sidebar_places() -> Vec<SidebarPlace> {
     }
 
     places.push(SidebarPlace {
-        label: "Computer".into(),
-        icon: "drive-harddisk",
+        label: "Komputer".into(),
+        glyph: Glyph::Computer,
+        color: "gray",
         path: PathBuf::from("/"),
     });
 
@@ -215,7 +221,18 @@ fn format_mtime(info: &gio::FileInfo) -> String {
         if same_day {
             return dt
                 .format("%H:%M")
-                .map(|s| format!("Today, {s}"))
+                .map(|s| format!("Dziś, {s}"))
+                .unwrap_or_default();
+        }
+        let yesterday = now.add_days(-1);
+        if let Ok(y) = yesterday
+            && dt.year() == y.year()
+            && dt.month() == y.month()
+            && dt.day_of_month() == y.day_of_month()
+        {
+            return dt
+                .format("%H:%M")
+                .map(|s| format!("Wczoraj, {s}"))
                 .unwrap_or_default();
         }
     }
@@ -316,13 +333,15 @@ impl FileChooserUi {
         };
         let gtk_filters: Vec<FileFilter> = offered.iter().map(map_filter).collect();
 
-        // Main Adwaita Window
-        let window = adw::Window::new();
+        // Czyste okno Calcite (1:1 z calcite::Shell / Quartz, bez adw::HeaderBar)
+        let window = gtk4::Window::new();
         window.set_title(Some(&title));
         window.set_default_size(880, 560);
         window.set_modal(self.modal);
+        window.add_css_class("cl-window");
         window.add_css_class("crystal-portal-dialog");
         window.add_css_class("macos-finder-window");
+        window.set_titlebar(Some(&GtkBox::builder().visible(false).build()));
 
         // State
         let current_dir = Rc::new(RefCell::new(initial_dir.clone()));
@@ -415,7 +434,8 @@ impl FileChooserUi {
             single.set_can_unselect(true);
         }
 
-        // --- Sidebar (Finder Favorites) ---
+        // --- Lewy unoszący się panel boczny (1:1 z calcite::Shell / Quartz) ---
+        let is_light = crate::gui::theme::is_light_theme();
         let places = collect_sidebar_places();
         let sidebar_list = ListBox::new();
         sidebar_list.add_css_class("navigation-sidebar");
@@ -423,15 +443,12 @@ impl FileChooserUi {
 
         for place in &places {
             let row_box = GtkBox::new(Orientation::Horizontal, 10);
-            row_box.set_margin_top(2);
-            row_box.set_margin_bottom(2);
-            let icon = Image::from_icon_name(place.icon);
-            icon.set_pixel_size(18);
-            icon.add_css_class("finder-sidebar-icon");
+            row_box.set_valign(Align::Center);
+            let tile = crate::gui::icons::tile(place.glyph, place.color, 24);
             let label = Label::new(Some(&place.label));
             label.set_xalign(0.0);
             label.set_ellipsize(gtk4::pango::EllipsizeMode::End);
-            row_box.append(&icon);
+            row_box.append(&tile);
             row_box.append(&label);
 
             let row = ListBoxRow::new();
@@ -442,70 +459,187 @@ impl FileChooserUi {
         let sidebar_scroll = ScrolledWindow::new();
         sidebar_scroll.set_child(Some(&sidebar_list));
         sidebar_scroll.set_vexpand(true);
+        sidebar_scroll.set_policy(PolicyType::Never, PolicyType::Automatic);
 
-        let sidebar_header = adw::HeaderBar::new();
-        sidebar_header.set_show_start_title_buttons(false);
-        sidebar_header.set_show_end_title_buttons(false);
-        let sidebar_title = Label::new(Some("Favorites"));
-        sidebar_title.add_css_class("finder-sidebar-title");
-        sidebar_header.set_title_widget(Some(&sidebar_title));
+        let side_lights_bar = GtkBox::new(Orientation::Horizontal, 6);
+        side_lights_bar.set_height_request(28);
+        side_lights_bar.set_margin_bottom(10);
+        side_lights_bar.append(&crate::gui::dialog::traffic_lights(&window));
+        let side_spacer = GtkBox::new(Orientation::Horizontal, 0);
+        side_spacer.set_hexpand(true);
+        side_lights_bar.append(&side_spacer);
+        let side_handle = gtk4::WindowHandle::new();
+        side_handle.set_child(Some(&side_lights_bar));
 
-        let sidebar_toolbar = adw::ToolbarView::new();
-        sidebar_toolbar.add_top_bar(&sidebar_header);
-        sidebar_toolbar.set_content(Some(&sidebar_scroll));
-        sidebar_toolbar.add_css_class("finder-sidebar-pane");
+        let side_frame = GtkBox::builder()
+            .orientation(Orientation::Vertical)
+            .spacing(2)
+            .width_request(212)
+            .margin_top(8)
+            .margin_bottom(8)
+            .margin_start(8)
+            .css_classes(["cl-sidebar"])
+            .build();
+        side_frame.append(&side_handle);
+        side_frame.append(&sidebar_scroll);
 
-        let sidebar_page = adw::NavigationPage::new(&sidebar_toolbar, "Favorites");
-
-        // --- Content HeaderBar (macOS Finder Toolbar) ---
-        let back_btn = Button::from_icon_name("go-previous-symbolic");
-        back_btn.set_tooltip_text(Some("Back"));
+        // --- Górny pasek narzędzi nad treścią (przezroczyste .cl-icon z równymi SVG) ---
+        let back_btn = Button::new();
+        back_btn.add_css_class("cl-icon");
+        back_btn.set_child(Some(&crate::gui::icons::toolbar_icon(
+            crate::gui::icons::ToolbarIcon::Back,
+            is_light,
+            16,
+        )));
+        back_btn.set_tooltip_text(Some("Wstecz"));
         back_btn.set_sensitive(false);
 
-        let fwd_btn = Button::from_icon_name("go-next-symbolic");
-        fwd_btn.set_tooltip_text(Some("Forward"));
+        let fwd_btn = Button::new();
+        fwd_btn.add_css_class("cl-icon");
+        fwd_btn.set_child(Some(&crate::gui::icons::toolbar_icon(
+            crate::gui::icons::ToolbarIcon::Forward,
+            is_light,
+            16,
+        )));
+        fwd_btn.set_tooltip_text(Some("Dalej"));
         fwd_btn.set_sensitive(false);
 
-        let nav_box = GtkBox::new(Orientation::Horizontal, 0);
-        nav_box.add_css_class("linked");
+        let nav_box = GtkBox::new(Orientation::Horizontal, 2);
         nav_box.append(&back_btn);
         nav_box.append(&fwd_btn);
 
-        let up_btn = Button::from_icon_name("go-up-symbolic");
-        up_btn.set_tooltip_text(Some("Parent Folder"));
+        let up_btn = Button::new();
+        up_btn.add_css_class("cl-icon");
+        up_btn.set_child(Some(&crate::gui::icons::toolbar_icon(
+            crate::gui::icons::ToolbarIcon::Up,
+            is_light,
+            16,
+        )));
+        up_btn.set_tooltip_text(Some("Folder nadrzędny (Alt+↑)"));
+
+        // Klikalna ścieżka Calcite: okruszki na co dzień, edycja ręczna po kliknięciu lub Ctrl+L.
+        let path_stack = gtk4::Stack::new();
+        path_stack.set_hexpand(true);
+        path_stack.set_transition_type(gtk4::StackTransitionType::Crossfade);
+        path_stack.set_transition_duration(120);
+
+        fn format_crumbs(path: &std::path::Path) -> String {
+            let home = glib::home_dir();
+            if let Ok(rel) = path.strip_prefix(&home) {
+                if rel.as_os_str().is_empty() {
+                    "Domowy".to_owned()
+                } else {
+                    rel.components()
+                        .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                        .collect::<Vec<_>>()
+                        .join("  ›  ")
+                }
+            } else {
+                let parts: Vec<String> = path
+                    .components()
+                    .filter_map(|c| match c {
+                        std::path::Component::RootDir => None,
+                        other => Some(other.as_os_str().to_string_lossy().into_owned()),
+                    })
+                    .collect();
+                if parts.is_empty() {
+                    "/".to_owned()
+                } else {
+                    parts.join("  ›  ")
+                }
+            }
+        }
+
+        let path_btn = Button::new();
+        path_btn.add_css_class("cl-path-btn");
+        path_btn.set_hexpand(true);
+        path_btn.set_tooltip_text(Some("Kliknij lub naciśnij Ctrl+L, aby ręcznie edytować ścieżkę"));
+        let path_btn_box = GtkBox::new(Orientation::Horizontal, 8);
+        let path_btn_icon = crate::gui::icons::folder_icon(16);
+        let path_btn_label = Label::new(Some(&format_crumbs(&initial_dir)));
+        path_btn_label.set_xalign(0.0);
+        path_btn_label.set_hexpand(true);
+        path_btn_label.set_ellipsize(gtk4::pango::EllipsizeMode::Start);
+        let path_edit_icon = crate::gui::icons::toolbar_icon(
+            crate::gui::icons::ToolbarIcon::Edit,
+            is_light,
+            14,
+        );
+        path_edit_icon.set_opacity(0.55);
+        path_btn_box.append(&path_btn_icon);
+        path_btn_box.append(&path_btn_label);
+        path_btn_box.append(&path_edit_icon);
+        path_btn.set_child(Some(&path_btn_box));
 
         let path_entry = Entry::new();
         path_entry.set_hexpand(true);
         path_entry.set_text(&initial_dir.display().to_string());
-        path_entry.set_placeholder_text(Some("Ścieżka folderu… (Ctrl+L)"));
-        path_entry.set_tooltip_text(Some("Kliknij lub naciśnij Ctrl+L, aby wpisać, skopiować lub wkleić ścieżkę"));
-        path_entry.set_primary_icon_name(Some("folder-symbolic"));
+        path_entry.set_placeholder_text(Some("Ścieżka folderu… (Enter zatwierdza, Esc cofa)"));
+        path_entry.set_tooltip_text(Some("Enter nawiguje • Esc wraca do okruszków"));
+        path_entry.add_css_class("cl-field");
         path_entry.add_css_class("finder-path-entry");
 
+        path_stack.add_named(&path_btn, Some("crumbs"));
+        path_stack.add_named(&path_entry, Some("edit"));
+        path_stack.set_visible_child_name("crumbs");
+
+        {
+            let stack = path_stack.clone();
+            let entry = path_entry.clone();
+            let cur = current_dir.clone();
+            path_btn.connect_clicked(move |_| {
+                entry.set_text(&cur.borrow().display().to_string());
+                stack.set_visible_child_name("edit");
+                entry.grab_focus();
+                entry.select_region(0, -1);
+            });
+        }
+
         let search_toggle = ToggleButton::new();
-        search_toggle.set_icon_name("edit-find-symbolic");
-        search_toggle.set_tooltip_text(Some("Search (Ctrl+F)"));
+        search_toggle.add_css_class("cl-icon");
+        search_toggle.set_child(Some(&crate::gui::icons::toolbar_icon(
+            crate::gui::icons::ToolbarIcon::Search,
+            is_light,
+            16,
+        )));
+        search_toggle.set_tooltip_text(Some("Szukaj (Ctrl+F)"));
 
         let hidden_toggle = ToggleButton::new();
-        hidden_toggle.set_icon_name("view-reveal-symbolic");
-        hidden_toggle.set_tooltip_text(Some("Show Hidden Files (Ctrl+H)"));
+        hidden_toggle.add_css_class("cl-icon");
+        hidden_toggle.set_child(Some(&crate::gui::icons::toolbar_icon(
+            crate::gui::icons::ToolbarIcon::Eye,
+            is_light,
+            16,
+        )));
+        hidden_toggle.set_tooltip_text(Some("Pokaż ukryte pliki (Ctrl+H)"));
 
-        let new_folder_btn = Button::from_icon_name("folder-new-symbolic");
-        new_folder_btn.set_tooltip_text(Some("New Folder"));
+        let new_folder_btn = Button::new();
+        new_folder_btn.add_css_class("cl-icon");
+        new_folder_btn.set_child(Some(&crate::gui::icons::toolbar_icon(
+            crate::gui::icons::ToolbarIcon::FolderNew,
+            is_light,
+            16,
+        )));
+        new_folder_btn.set_tooltip_text(Some("Nowy folder"));
 
-        let content_header = adw::HeaderBar::new();
-        content_header.set_show_start_title_buttons(false);
-        content_header.set_show_end_title_buttons(true);
-        content_header.set_title_widget(Some(&path_entry));
-        content_header.pack_start(&nav_box);
-        content_header.pack_start(&up_btn);
-        content_header.pack_end(&new_folder_btn);
-        content_header.pack_end(&hidden_toggle);
-        content_header.pack_end(&search_toggle);
+        let toolbar_box = GtkBox::new(Orientation::Horizontal, 6);
+        toolbar_box.add_css_class("cl-toolbar");
+        toolbar_box.set_margin_top(2);
+        toolbar_box.set_margin_bottom(8);
+        toolbar_box.set_margin_start(14);
+        toolbar_box.set_margin_end(16);
+        toolbar_box.append(&nav_box);
+        toolbar_box.append(&up_btn);
+        toolbar_box.append(&path_stack);
+        toolbar_box.append(&search_toggle);
+        toolbar_box.append(&hidden_toggle);
+        toolbar_box.append(&new_folder_btn);
+        let toolbar_handle = gtk4::WindowHandle::new();
+        toolbar_handle.set_child(Some(&toolbar_box));
 
         // Search bar
         let search_entry = SearchEntry::new();
-        search_entry.set_placeholder_text(Some("Search files…"));
+        search_entry.set_placeholder_text(Some("Szukaj plików…"));
         search_entry.set_hexpand(true);
         let search_bar = SearchBar::new();
         search_bar.set_child(Some(&search_entry));
@@ -571,13 +705,12 @@ impl FileChooserUi {
                 .and_then(|w| w.downcast::<Label>().ok());
 
             if let Some(icon) = icon {
-                if info_is_dir(&info) {
-                    icon.set_icon_name(Some("folder"));
-                } else if let Some(gicon) = info.icon() {
-                    icon.set_from_gicon(&gicon);
+                let rendered = if info_is_dir(&info) {
+                    crate::gui::icons::folder_icon(22)
                 } else {
-                    icon.set_icon_name(Some("text-x-generic"));
-                }
+                    crate::gui::icons::file_icon(info.content_type().as_deref(), 22)
+                };
+                icon.set_paintable(rendered.paintable().as_ref());
             }
             if let Some(name) = name {
                 name.set_text(&info.display_name());
@@ -600,20 +733,22 @@ impl FileChooserUi {
         list_scroll.set_hexpand(true);
 
         let content_box = GtkBox::new(Orientation::Vertical, 0);
+        content_box.set_vexpand(true);
         content_box.append(&search_bar);
         content_box.append(&list_scroll);
 
-        // --- Bottom Bar (macOS NSOpenPanel / NSSavePanel footer) ---
-        let bottom_bar = GtkBox::new(Orientation::Vertical, 8);
-        bottom_bar.add_css_class("finder-bottom-bar");
+        // --- Stopka Calcite (.cl-footer) ---
+        let bottom_bar = GtkBox::new(Orientation::Vertical, 10);
+        bottom_bar.add_css_class("cl-footer");
 
         let filename_entry: Option<Entry> = if self.save {
-            let save_row = GtkBox::new(Orientation::Horizontal, 10);
-            let save_lbl = Label::new(Some("Zapisz jako:"));
+            let save_row = GtkBox::new(Orientation::Horizontal, 12);
+            let save_lbl = Label::new(Some("Nazwa pliku"));
             save_lbl.add_css_class("finder-save-label");
             let entry = Entry::new();
+            entry.add_css_class("cl-field");
             entry.set_hexpand(true);
-            entry.set_placeholder_text(Some("Untitled"));
+            entry.set_placeholder_text(Some("bez-nazwy"));
             if let Some(name) = &initial_name {
                 entry.set_text(name);
             }
@@ -655,32 +790,30 @@ impl FileChooserUi {
         actions_row.append(&spacer);
 
         let cancel_btn = Button::with_label(&cancel_label);
+        cancel_btn.add_css_class("cl-btn");
         cancel_btn.set_valign(Align::Center);
 
         let accept_btn = Button::with_label(&accept_label);
-        accept_btn.add_css_class("suggested-action");
+        accept_btn.add_css_class("cl-btn");
+        accept_btn.add_css_class("primary");
         accept_btn.set_valign(Align::Center);
 
         actions_row.append(&cancel_btn);
         actions_row.append(&accept_btn);
         bottom_bar.append(&actions_row);
 
-        let content_toolbar = adw::ToolbarView::new();
-        content_toolbar.add_top_bar(&content_header);
-        content_toolbar.set_content(Some(&content_box));
-        content_toolbar.add_bottom_bar(&bottom_bar);
-        content_toolbar.add_css_class("finder-content-pane");
+        let main_col = GtkBox::new(Orientation::Vertical, 0);
+        main_col.set_hexpand(true);
+        main_col.set_vexpand(true);
+        main_col.append(&toolbar_handle);
+        main_col.append(&content_box);
+        main_col.append(&bottom_bar);
 
-        let content_page = adw::NavigationPage::new(&content_toolbar, "Files");
+        let root_shell = GtkBox::new(Orientation::Horizontal, 0);
+        root_shell.append(&side_frame);
+        root_shell.append(&main_col);
 
-        let split_view = adw::NavigationSplitView::new();
-        split_view.set_sidebar(Some(&sidebar_page));
-        split_view.set_content(Some(&content_page));
-        split_view.set_sidebar_width_fraction(0.24);
-        split_view.set_min_sidebar_width(185.0);
-        split_view.set_max_sidebar_width(245.0);
-
-        window.set_content(Some(&split_view));
+        window.set_child(Some(&root_shell));
 
         // --- Navigation helper ---
         let navigate_to: Rc<dyn Fn(PathBuf, bool)> = Rc::new({
@@ -692,6 +825,8 @@ impl FileChooserUi {
             let fwd_btn = fwd_btn.clone();
             let up_btn = up_btn.clone();
             let path_entry = path_entry.clone();
+            let path_btn_label = path_btn_label.clone();
+            let path_stack = path_stack.clone();
             let search_entry = search_entry.clone();
             move |new_path: PathBuf, record_history: bool| {
                 if !new_path.is_dir() {
@@ -709,6 +844,8 @@ impl FileChooserUi {
                 dir_list.set_file(Some(&gio::File::for_path(&new_path)));
                 let _ = new_path.file_name();
                 path_entry.set_text(&new_path.display().to_string());
+                path_btn_label.set_text(&format_crumbs(&new_path));
+                path_stack.set_visible_child_name("crumbs");
                 back_btn.set_sensitive(!history_back.borrow().is_empty());
                 fwd_btn.set_sensitive(!history_fwd.borrow().is_empty());
                 up_btn.set_sensitive(new_path.parent().is_some());
@@ -722,9 +859,11 @@ impl FileChooserUi {
         {
             let nav = navigate_to.clone();
             let current_dir = current_dir.clone();
+            let stack = path_stack.clone();
             path_entry.connect_activate(move |entry| {
                 let raw = entry.text().trim().to_owned();
                 if raw.is_empty() {
+                    stack.set_visible_child_name("crumbs");
                     return;
                 }
                 let expanded = if raw == "~" {
@@ -738,6 +877,7 @@ impl FileChooserUi {
                     nav(expanded, true);
                 } else {
                     entry.set_text(&current_dir.borrow().display().to_string());
+                    stack.set_visible_child_name("crumbs");
                 }
             });
         }
@@ -1057,15 +1197,23 @@ impl FileChooserUi {
             let search_toggle = search_toggle.clone();
             let search_entry = search_entry.clone();
             let path_entry = path_entry.clone();
+            let path_stack = path_stack.clone();
             let hidden_toggle = hidden_toggle.clone();
             let current_dir = current_dir.clone();
             let nav = navigate_to.clone();
             key_ctrl.connect_key_pressed(move |_, key, _, mods| {
                 if key == gdk::Key::Escape {
+                    if path_stack.visible_child_name().as_deref() == Some("edit") {
+                        path_entry.set_text(&current_dir.borrow().display().to_string());
+                        path_stack.set_visible_child_name("crumbs");
+                        return glib::Propagation::Stop;
+                    }
                     c(false);
                     return glib::Propagation::Stop;
                 }
                 if mods.contains(gdk::ModifierType::CONTROL_MASK) && (key == gdk::Key::l || key == gdk::Key::L) {
+                    path_entry.set_text(&current_dir.borrow().display().to_string());
+                    path_stack.set_visible_child_name("edit");
                     path_entry.grab_focus();
                     path_entry.select_region(0, -1);
                     return glib::Propagation::Stop;

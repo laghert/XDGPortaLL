@@ -47,59 +47,70 @@ impl DynamicLauncherUi {
         // application launcher.
         let is_webapp = self.launcher_type == 2;
         let title = if is_webapp {
-            t!("create_web_application")
+            "Dodaj aplikację WWW"
         } else {
-            t!("create_application")
+            "Dodaj skrót do programów"
         };
         let subtitle = if is_webapp {
-            format!("{} wants to create a web application.", self.app_id)
+            "Program pojawi się w menu i możesz go przypiąć do docka."
         } else {
-            format!("{} wants to create an application.", self.app_id)
+            "Program pojawi się w menu i możesz go przypiąć do docka."
         };
 
-        let dialog = crate::gui::dialog::CustomDialog::new(&title, self.modal);
+        let dialog = crate::gui::dialog::CustomDialog::new(title, self.modal);
+        dialog.window.set_default_width(440);
+        dialog.window.set_default_height(340);
 
         let cancel_button = Button::with_label(&t!("cancel_action"));
+        cancel_button.add_css_class("cl-btn");
         let ok_button = Button::with_label(&t!("create_action"));
-        ok_button.add_css_class("suggested-action");
+        ok_button.add_css_class("cl-btn");
+        ok_button.add_css_class("primary");
 
         dialog.action_area.append(&cancel_button);
         dialog.action_area.append(&ok_button);
 
-        let subtitle_lbl = Label::new(Some(&subtitle));
-        subtitle_lbl.add_css_class("title-2");
-        subtitle_lbl.set_halign(Align::Start);
-        dialog.content_area.append(&subtitle_lbl);
-
-        let hbox = GtkBox::new(Orientation::Horizontal, crate::gui::DEFAULT_SPACING);
-        hbox.set_margin_top(crate::gui::ELEMENT_MARGIN);
-        dialog.content_area.append(&hbox);
-
-        let image: Image = match (self.icon_data.take(), self.icon_name.as_ref()) {
-            (Some(bytes), _) => {
-                // Hand the owned bytes to `glib::Bytes` without copying. `Bytes::from(&Vec)`
-                // goes through `Bytes::new`, which copies the icon data.
-                let bytes_glib = glib::Bytes::from_owned(bytes);
-                let icon = gio::BytesIcon::new(&bytes_glib);
-                Image::from_gicon(&icon)
-            }
-            (None, Some(name)) => Image::from_icon_name(name.as_str()),
-            (None, None) => Image::from_icon_name("application-x-executable"),
+        let lead_tile = if let Some(bytes) = self.icon_data.take() {
+            let bytes_glib = glib::Bytes::from_owned(bytes);
+            let icon = gio::BytesIcon::new(&bytes_glib);
+            let image = Image::from_gicon(&icon);
+            image.set_pixel_size(56);
+            let wrap = GtkBox::new(Orientation::Vertical, 0);
+            wrap.set_halign(Align::Center);
+            wrap.set_valign(Align::Center);
+            wrap.append(&image);
+            wrap
+        } else {
+            crate::gui::icons::tile(crate::gui::icons::Glyph::AppGrid, "green", 56)
         };
-        image.set_pixel_size(64);
-        hbox.append(&image);
+        dialog
+            .content_area
+            .append(&crate::gui::dialog::hero(&lead_tile, title, subtitle));
 
-        let vbox = GtkBox::new(Orientation::Vertical, crate::gui::SMALL_MARGIN);
-        hbox.append(&vbox);
+        let card = GtkBox::new(Orientation::Vertical, 6);
+        card.add_css_class("cl-group");
+        card.set_margin_top(4);
 
-        let name_label = Label::new(Some(&t!("name")));
+        let inner = GtkBox::new(Orientation::Vertical, 6);
+        inner.set_margin_top(12);
+        inner.set_margin_bottom(14);
+        inner.set_margin_start(14);
+        inner.set_margin_end(14);
+
+        let name_label = Label::new(Some("Nazwa"));
         name_label.set_halign(Align::Start);
-        vbox.append(&name_label);
+        name_label.add_css_class("cl-dim");
+        inner.append(&name_label);
 
         let name_entry = Entry::new();
+        name_entry.add_css_class("cl-field");
+        name_entry.set_hexpand(true);
         name_entry.set_text(&self.name);
         name_entry.set_editable(self.editable_name);
-        vbox.append(&name_entry);
+        inner.append(&name_entry);
+
+        card.append(&inner);
+        dialog.content_area.append(&card);
 
         let window = dialog.window.clone();
 

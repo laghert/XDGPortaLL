@@ -104,6 +104,14 @@ impl AppChooser {
             }
         }
 
+        // Paczki z programami otwiera od razu instalator, tak jak w menedżerze plików.
+        if let Some(choice) = installer_for(options.content_type.as_deref(), &choices) {
+            return Response::success(ChooseApplicationResults {
+                choice: Some(choice),
+                activation_token: options.activation_token,
+            });
+        }
+
         let (update_sender, update_receiver) = mpsc::channel(CHANNEL_BUFFER_SIZE);
 
         // The map key and the guard each need an owned handle: clone one for the
@@ -144,6 +152,30 @@ impl AppChooser {
             Err(e) => Response::from_ui_error(e),
         }
     }
+}
+
+/// Program instalujący paczki w CrystalOS.
+const INSTALLER: &str = "dev.crystalde.Amethyst";
+const PACKAGE_TYPES: [&str; 6] = [
+    "application/vnd.debian.binary-package",
+    "application/x-deb",
+    "application/x-rpm",
+    "application/vnd.appimage",
+    "application/x-iso9660-appimage",
+    "application/vnd.flatpak.ref",
+];
+
+/// Id instalatora, gdy plik jest paczką i instalator jest wśród propozycji.
+fn installer_for(content_type: Option<&str>, choices: &[String]) -> Option<String> {
+    let content_type = content_type?;
+    if !PACKAGE_TYPES.contains(&content_type) {
+        return None;
+    }
+    choices
+        .iter()
+        .map(|c| c.strip_suffix(".desktop").unwrap_or(c))
+        .find(|c| *c == INSTALLER)
+        .map(str::to_owned)
 }
 
 /// The D-Bus interface implementation for `org.freedesktop.impl.portal.AppChooser`.
@@ -249,6 +281,17 @@ mod tests {
     #[test]
     fn test_choose_application_results_signature() {
         assert_eq!(ChooseApplicationResults::SIGNATURE, "a{sv}");
+    }
+
+    #[test]
+    fn packages_go_straight_to_the_installer() {
+        let choices = vec!["lstore".to_owned(), "dev.crystalde.Amethyst".to_owned()];
+        assert_eq!(
+            super::installer_for(Some("application/x-rpm"), &choices).as_deref(),
+            Some("dev.crystalde.Amethyst")
+        );
+        assert_eq!(super::installer_for(Some("text/plain"), &choices), None);
+        assert_eq!(super::installer_for(Some("application/x-rpm"), &[]), None);
     }
 
     #[tokio::test]

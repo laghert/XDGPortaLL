@@ -62,25 +62,25 @@ impl Default for CrystalThemeConfig {
     fn default() -> Self {
         Self {
             is_light: false,
-            accent_hex: "#0a84ff".to_owned(),
+            accent_hex: "#3584e4".to_owned(),
             icon_theme: "WhiteSur-dark".to_owned(),
-            tint_alpha: 0.74,
-            border_radius: 14,
+            tint_alpha: 1.0,
+            border_radius: 18,
         }
     }
 }
 
 fn preset_accent_hex(preset: &str) -> Option<&'static str> {
     match preset.to_ascii_lowercase().as_str() {
-        "crystalblue" | "crystal_blue" | "blue" => Some("#0a84ff"),
+        "crystalblue" | "crystal_blue" | "blue" => Some("#3584e4"),
         "indigo" => Some("#5e5ce6"),
-        "purple" | "violet" => Some("#bf5af2"),
+        "purple" | "violet" => Some("#7a48d8"),
         "pink" => Some("#ff375f"),
         "red" | "crimson" => Some("#ff453a"),
-        "orange" | "amber" => Some("#ff9f0a"),
-        "green" | "mint" => Some("#30d158"),
-        "teal" | "cyan" => Some("#64d2ff"),
-        "graphite" | "slate" => Some("#8e8e93"),
+        "orange" | "amber" => Some("#ea7317"),
+        "green" | "mint" => Some("#1f9d5c"),
+        "teal" | "cyan" => Some("#3aa3d8"),
+        "graphite" | "slate" => Some("#656a7a"),
         _ => None,
     }
 }
@@ -88,47 +88,69 @@ fn preset_accent_hex(preset: &str) -> Option<&'static str> {
 fn read_crystal_theme_config() -> CrystalThemeConfig {
     let mut cfg = CrystalThemeConfig::default();
     let path = glib::user_config_dir().join("crystalde/config.toml");
-    let Ok(contents) = fs::read_to_string(&path) else {
-        return cfg;
-    };
+    if let Ok(contents) = fs::read_to_string(&path) {
+        let mut custom_accent: Option<String> = None;
+        let mut preset_accent: Option<&'static str> = None;
 
-    let mut custom_accent: Option<String> = None;
-    let mut preset_accent: Option<&'static str> = None;
-
-    for raw in contents.lines() {
-        let line = raw.trim();
-        if line.is_empty() || line.starts_with('#') || line.starts_with('[') {
-            continue;
+        for raw in contents.lines() {
+            let line = raw.trim();
+            if line.is_empty() || line.starts_with('#') || line.starts_with('[') {
+                continue;
+            }
+            let Some((key, val)) = line.split_once('=') else {
+                continue;
+            };
+            let key = key.trim();
+            let val = val.split_once(" #").map_or(val, |(v, _)| v);
+            let val = val.trim().trim_matches(['"', '\'']);
+            match key {
+                "color_scheme" | "gtk_theme" => {
+                    cfg.is_light = val.to_ascii_lowercase().contains("light");
+                }
+                "icon_theme" if !val.is_empty() => cfg.icon_theme = val.to_owned(),
+                "accent" => preset_accent = preset_accent_hex(val),
+                "custom_accent_hex" if val.starts_with('#') && (val.len() == 7 || val.len() == 4) => {
+                    custom_accent = Some(val.to_owned());
+                }
+                "tint_alpha" => {
+                    if let Ok(a) = val.parse::<f32>() {
+                        cfg.tint_alpha = (a * 0.84).clamp(0.56, 0.88);
+                    }
+                }
+                "border_radius" => {
+                    if let Ok(r) = val.parse::<i32>() {
+                        cfg.border_radius = r.clamp(10, 24);
+                    }
+                }
+                _ => {}
+            }
         }
-        let Some((key, val)) = line.split_once('=') else {
-            continue;
-        };
-        let key = key.trim();
-        let val = val.trim().trim_matches('"');
-        match key {
-            "color_scheme" => cfg.is_light = val.eq_ignore_ascii_case("light"),
-            "icon_theme" if !val.is_empty() => cfg.icon_theme = val.to_owned(),
-            "accent" => preset_accent = preset_accent_hex(val),
-            "custom_accent_hex" if val.starts_with('#') && (val.len() == 7 || val.len() == 4) => {
-                custom_accent = Some(val.to_owned());
-            }
-            "tint_alpha" => {
-                if let Ok(a) = val.parse::<f32>() {
-                    cfg.tint_alpha = (a * 0.84).clamp(0.56, 0.88);
-                }
-            }
-            "border_radius" => {
-                if let Ok(r) = val.parse::<i32>() {
-                    cfg.border_radius = r.clamp(10, 24);
-                }
-            }
-            _ => {}
+        if let Some(hex) = custom_accent.or_else(|| preset_accent.map(str::to_owned)) {
+            cfg.accent_hex = hex;
         }
     }
-    if let Some(hex) = custom_accent.or_else(|| preset_accent.map(str::to_owned)) {
-        cfg.accent_hex = hex;
+
+    // Tak jak w CrystalDE/crates/calcite/src/theme.rs: zmienne środowiskowe mają pierwszeństwo.
+    match std::env::var("CALCITE_THEME").as_deref() {
+        Ok("light") => cfg.is_light = true,
+        Ok("dark") => cfg.is_light = false,
+        _ => {}
+    }
+    if let Ok(val) = std::env::var("CALCITE_ACCENT") {
+        let v = val.trim();
+        if let Some(hex) = preset_accent_hex(v) {
+            cfg.accent_hex = hex.to_owned();
+        } else if v.starts_with('#') && v.len() == 7 && v[1..].bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            cfg.accent_hex = v.to_ascii_lowercase();
+        }
     }
     cfg
+}
+
+/// Czy aktywny motyw Calcite jest jasny (do doboru koloru ikon paska narzędzi).
+pub fn is_light_theme() -> bool {
+    read_crystal_theme_config().is_light
 }
 
 fn hex_to_rgb(hex: &str) -> (u8, u8, u8) {
@@ -148,405 +170,518 @@ fn hex_to_rgb(hex: &str) -> (u8, u8, u8) {
 fn build_crystal_glass_css(cfg: &CrystalThemeConfig) -> String {
     let (ar, ag, ab) = hex_to_rgb(&cfg.accent_hex);
     let accent = &cfg.accent_hex;
-    let radius = cfg.border_radius;
-    let card_radius = (radius - 2).max(8);
-    let ctrl_radius = (radius - 6).max(6);
-    let tint_a = cfg.tint_alpha;
+    let dark = !cfg.is_light;
 
-    let (
-        win_bg,
-        header_bg,
-        sidebar_bg,
-        card_bg,
-        popover_bg,
-        entry_bg,
-        border,
-        border_subtle,
-        highlight,
-        fg,
-        fg_muted,
-        tile_bg,
-        tile_hover,
-        tile_active,
-        sel_bg,
-        sel_fg,
-        sel_muted,
-        win_shadow,
-    ) = if cfg.is_light {
+    // Dokładne tokeny 1:1 z CrystalDE/crates/calcite/src/theme.rs
+    let (bg, side, card, card_elev, pop, fg, dim, ink, win_shadow, sel_muted) = if dark {
         (
-            format!("rgba(244, 247, 252, {tint_a:.2})"),
-            "rgba(255, 255, 255, 0.56)",
-            "rgba(232, 237, 246, 0.62)",
-            "rgba(255, 255, 255, 0.58)",
-            "rgba(250, 252, 255, 0.94)",
-            "rgba(255, 255, 255, 0.72)",
-            "rgba(255, 255, 255, 0.76)",
-            "rgba(15, 23, 42, 0.09)",
-            "rgba(255, 255, 255, 0.92)",
-            "rgba(17, 20, 28, 0.94)",
-            "rgba(17, 20, 28, 0.62)",
-            "rgba(15, 23, 42, 0.05)",
-            "rgba(15, 23, 42, 0.095)",
-            "rgba(15, 23, 42, 0.145)",
-            format!("rgba({ar}, {ag}, {ab}, 0.22)"),
-            "rgba(17, 20, 28, 0.96)",
-            "rgba(17, 20, 28, 0.72)",
-            "0 20px 54px rgba(15, 23, 42, 0.18)",
+            "#17181d",
+            "#1f2027",
+            "#22242c",
+            "#2c2f3a",
+            "#262831",
+            "#f4f4f7",
+            "#9a9dab",
+            "255,255,255",
+            "0 30px 70px rgba(0, 0, 0, 0.55), 0 0 0 1px rgba(255, 255, 255, 0.09)",
+            "rgba(244, 244, 247, 0.78)",
         )
     } else {
         (
-            format!("rgba(20, 22, 29, {tint_a:.2})"),
-            "rgba(255, 255, 255, 0.04)",
-            "rgba(12, 14, 20, 0.54)",
-            "rgba(255, 255, 255, 0.05)",
-            "rgba(26, 29, 38, 0.94)",
-            "rgba(0, 0, 0, 0.28)",
-            "rgba(255, 255, 255, 0.18)",
-            "rgba(255, 255, 255, 0.08)",
-            "rgba(255, 255, 255, 0.22)",
-            "rgba(246, 248, 252, 0.95)",
-            "rgba(235, 240, 250, 0.62)",
-            "rgba(255, 255, 255, 0.08)",
-            "rgba(255, 255, 255, 0.14)",
-            "rgba(255, 255, 255, 0.21)",
-            format!("rgba({ar}, {ag}, {ab}, 0.30)"),
+            "#f5f5f8",
+            "#e9eaf0",
             "#ffffff",
-            "rgba(255, 255, 255, 0.80)",
-            "0 24px 64px rgba(0, 0, 0, 0.56)",
+            "#ffffff",
+            "#ffffff",
+            "#16181f",
+            "#5d6271",
+            "20,23,31",
+            "0 24px 60px rgba(20, 23, 40, 0.20), 0 0 0 1px rgba(20, 23, 31, 0.10)",
+            "#464b59",
         )
     };
 
+    let line = format!("rgba({ink},{})", if dark { "0.075" } else { "0.08" });
+    let hover = format!("rgba({ink},0.07)");
+    let fill = format!("rgba({ink},{})", if dark { "0.09" } else { "0.07" });
+    let selected = format!("rgba({ink},0.12)");
+    let soft = format!("rgba({ar},{ag},{ab},0.20)");
+    let entry_bg = if dark {
+        "rgba(0, 0, 0, 0.26)"
+    } else {
+        "rgba(255, 255, 255, 0.96)"
+    };
+    let line_hi = format!("rgba({ink},{})", if dark { "0.14" } else { "0.14" });
+
     format!(
         r#"
+@define-color cl_accent {accent};
+@define-color accent_color {accent};
+@define-color accent_bg_color {accent};
+@define-color theme_bg_color {pop};
+@define-color theme_fg_color {fg};
+@define-color theme_base_color {card};
+@define-color theme_text_color {fg};
+@define-color theme_selected_bg_color {accent};
+@define-color theme_selected_fg_color #ffffff;
+
+/* --- Styl Calcite 1:1 (CrystalDE/crates/calcite/src/theme.rs) --- */
+window.cl-window,
 window.crystal-portal-dialog,
 dialog.crystal-portal-dialog {{
-    background: {win_bg};
+    background: {bg};
     color: {fg};
-    border-radius: {radius}px;
-    border: 1px solid {border};
-    box-shadow: inset 0 1px 0 {highlight}, {win_shadow};
-    font-family: "Inter", "SF Pro Display", "SF Pro Text", sans-serif;
+    font-family: "Inter", "SF Pro Text", system-ui, sans-serif;
+    font-size: 13px;
 }}
 
-window.crystal-portal-dialog headerbar,
-window.crystal-portal-dialog headerbar.crystal-dialog-header,
-dialog.crystal-portal-dialog headerbar {{
-    background: {header_bg};
-    color: {fg};
-    border-bottom: 1px solid {border_subtle};
-    box-shadow: inset 0 1px 0 {highlight};
-    padding: 6px 14px;
-    min-height: 46px;
+window.cl-window.csd,
+window.crystal-portal-dialog.csd {{
+    border-radius: 18px;
+    box-shadow: {win_shadow};
 }}
 
-window.crystal-portal-dialog headerbar title {{
-    font-weight: 600;
-    font-size: 0.96em;
-    letter-spacing: -0.015em;
-}}
-
-window.crystal-portal-dialog headerbar windowcontrols > button {{
-    background: {tile_bg};
-    border: 1px solid {border_subtle};
-    border-radius: 999px;
-    min-width: 24px;
-    min-height: 24px;
-    padding: 0;
-    margin: 0 2px;
-}}
-
-window.crystal-portal-dialog headerbar windowcontrols > button:hover {{
-    background: {tile_hover};
-    border-color: {border};
-}}
-
-window.crystal-portal-dialog headerbar windowcontrols > button.close:hover {{
-    background: rgba(255, 69, 58, 0.82);
-    color: #ffffff;
-}}
-
-window.crystal-portal-dialog .crystal-dialog-card {{
-    background: {card_bg};
-    border: 1px solid {border_subtle};
-    border-radius: {card_radius}px;
-    box-shadow: inset 0 1px 0 {highlight};
-    padding: 16px;
-}}
-
-window.crystal-portal-dialog .crystal-dialog-footer {{
-    padding-top: 4px;
-}}
-
-window.crystal-portal-dialog .title-2 {{
-    font-weight: 650;
-    font-size: 1.08em;
-    letter-spacing: -0.015em;
-    color: {fg};
-}}
-
-window.crystal-portal-dialog .dim-label {{
-    color: {fg_muted};
-    font-size: 0.90em;
-}}
-
-window.crystal-portal-dialog scrolledwindow.crystal-glass-scroll,
-window.crystal-portal-dialog frame > border {{
-    background: transparent;
-    border: 1px solid {border_subtle};
-    border-radius: {card_radius}px;
-}}
-
-window.crystal-portal-dialog listbox.crystal-glass-list {{
-    background: transparent;
-    padding: 4px;
-}}
-
-window.crystal-portal-dialog listbox.crystal-glass-list > row {{
-    border-radius: {ctrl_radius}px;
-    margin: 2px 4px;
-    padding: 8px 10px;
-    color: {fg};
-}}
-
-window.crystal-portal-dialog listbox.crystal-glass-list > row:hover {{
-    background: {tile_bg};
-}}
-
-window.crystal-portal-dialog listbox.crystal-glass-list > row:selected {{
-    background: {sel_bg};
-    color: {sel_fg};
-    box-shadow: inset 0 0 0 1px rgba({ar}, {ag}, {ab}, 0.55);
-}}
-
-window.crystal-portal-dialog button {{
-    background: {tile_bg};
-    color: {fg};
-    border: 1px solid {border_subtle};
-    border-radius: 999px;
-    padding: 6px 16px;
-    min-height: 32px;
-    font-weight: 550;
-}}
-
-window.crystal-portal-dialog button:hover {{
-    background: {tile_hover};
-    border-color: {border};
-}}
-
-window.crystal-portal-dialog button:active {{
-    background: {tile_active};
-}}
-
-window.crystal-portal-dialog button.suggested-action {{
-    background-image: linear-gradient(to bottom, rgba(255, 255, 255, 0.22), rgba(0, 0, 0, 0.08));
-    background-color: {accent};
-    color: #ffffff;
-    border: 1px solid rgba(255, 255, 255, 0.26);
-    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.34), 0 2px 6px rgba({ar}, {ag}, {ab}, 0.35);
-    font-weight: 600;
-    padding: 6px 20px;
-}}
-
-window.crystal-portal-dialog button.suggested-action:hover {{
-    background-color: shade({accent}, 1.08);
-}}
-
-window.crystal-portal-dialog button.suggested-action:disabled {{
-    opacity: 0.45;
-    box-shadow: none;
-}}
-
-window.crystal-portal-dialog entry,
-window.crystal-portal-dialog searchentry {{
-    background: {entry_bg};
-    color: {fg};
-    border: 1px solid {border_subtle};
-    border-radius: {ctrl_radius}px;
-    padding: 6px 12px;
-    min-height: 32px;
-}}
-
-window.crystal-portal-dialog entry:focus-within,
-window.crystal-portal-dialog searchentry:focus-within {{
-    border-color: {accent};
-    box-shadow: 0 0 0 3px rgba({ar}, {ag}, {ab}, 0.32);
-}}
-
-window.crystal-portal-dialog checkbutton {{
-    color: {fg};
-    padding: 3px 2px;
-}}
-
-window.crystal-portal-dialog checkbutton check,
-window.crystal-portal-dialog checkbutton radio {{
-    background: {entry_bg};
-    border: 1px solid {border};
-    border-radius: 5px;
-    min-width: 18px;
-    min-height: 18px;
-}}
-
-window.crystal-portal-dialog checkbutton radio {{
-    border-radius: 999px;
-}}
-
-window.crystal-portal-dialog checkbutton:checked check,
-window.crystal-portal-dialog checkbutton:checked radio {{
-    background-color: {accent};
-    border-color: {accent};
-    color: #ffffff;
-}}
-
-window.crystal-portal-dialog popover > contents {{
-    background: {popover_bg};
-    color: {fg};
-    border: 1px solid {border};
-    border-radius: {card_radius}px;
-    padding: 6px;
-    box-shadow: 0 12px 34px rgba(0, 0, 0, 0.36);
-}}
-
-window.crystal-portal-dialog .linked > button {{
+window.cl-window.csd.maximized,
+window.cl-window.csd.fullscreen,
+window.cl-window.csd.tiled {{
     border-radius: 0;
 }}
 
-window.crystal-portal-dialog .linked > button:first-child {{
-    border-top-left-radius: 999px;
-    border-bottom-left-radius: 999px;
-}}
-
-window.crystal-portal-dialog .linked > button:last-child {{
-    border-top-right-radius: 999px;
-    border-bottom-right-radius: 999px;
-}}
-
-window.crystal-portal-dialog scrollbar slider {{
-    background: {tile_hover};
-    border-radius: 999px;
-    min-width: 5px;
-    min-height: 5px;
-}}
-
-window.crystal-portal-dialog scrollbar slider:hover {{
-    background: {tile_active};
-}}
-
-/* --- Finder Liquid Glass FileChooser --- */
-window.macos-finder-window .finder-sidebar-pane {{
-    background: {sidebar_bg};
-    border-right: 1px solid {border_subtle};
-}}
-
-window.macos-finder-window .finder-sidebar-pane headerbar {{
-    background: transparent;
-    border-bottom: none;
-    box-shadow: none;
+.cl-toolbar {{
     min-height: 40px;
-    padding: 4px 10px;
+    padding: 8px 16px 0 16px;
+    background: transparent;
 }}
 
-window.macos-finder-window .finder-sidebar-title {{
-    font-size: 0.76em;
+.cl-sidebar {{
+    background: {side};
+    border: 1px solid {line};
+    border-radius: 14px;
+    padding: 10px 8px 8px 8px;
+}}
+
+/* Światła macOS (czerwony, żółty, zielony) — dokładnie 12×12 px */
+window.cl-window .cl-lights,
+window.crystal-portal-dialog .cl-lights {{
+    padding-left: 4px;
+}}
+window.cl-window button.cl-light,
+window.crystal-portal-dialog button.cl-light {{
+    min-width: 12px;
+    min-height: 12px;
+    padding: 0;
+    margin: 0;
+    border: none;
+    border-radius: 999px;
+    box-shadow: inset 0 0 0 0.5px rgba(0, 0, 0, 0.22);
+}}
+window.cl-window button.cl-light.cl-close {{ background: #ff5f57; }}
+window.cl-window button.cl-light.cl-min {{ background: #febc2e; }}
+window.cl-window button.cl-light.cl-max {{ background: #28c840; }}
+window.cl-window button.cl-light:hover {{ filter: brightness(0.90); }}
+
+/* Typografia skali Calcite: 11/12/13/15/20/28 */
+.cl-title {{ font-size: 28px; font-weight: 800; letter-spacing: -0.02em; color: {fg}; }}
+.cl-heading,
+window.crystal-portal-dialog .title-2 {{
+    font-size: 20px;
     font-weight: 700;
-    letter-spacing: 0.07em;
-    color: {fg_muted};
+    letter-spacing: -0.02em;
+    color: {fg};
+}}
+.cl-section {{ font-size: 15px; font-weight: 700; color: {fg}; }}
+.cl-name {{ font-size: 13px; font-weight: 600; color: {fg}; }}
+.cl-body {{ font-size: 13px; color: {dim}; }}
+.cl-dim,
+window.crystal-portal-dialog .dim-label {{
+    font-size: 12px;
+    color: {dim};
+}}
+.cl-small {{ font-size: 11px; color: {dim}; }}
+.cl-caps {{
+    font-size: 11px;
+    font-weight: 700;
+    color: {dim};
+    padding: 10px 8px 4px 8px;
 }}
 
-window.macos-finder-window list.navigation-sidebar {{
-    background: transparent;
-    padding: 6px;
+/* Kafelki ikon (promień 30%, gradient 1:1 z Calcite) */
+.cl-tile {{
+    border-radius: 30%;
+    color: #ffffff;
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.25);
+}}
+.cl-blue {{ background-image: linear-gradient(to bottom, #55a6ff, #2a72e5); }}
+.cl-green {{ background-image: linear-gradient(to bottom, #4fd08a, #1f9d5c); }}
+.cl-orange {{ background-image: linear-gradient(to bottom, #ffb04d, #ea7317); }}
+.cl-violet {{ background-image: linear-gradient(to bottom, #b58cff, #7a48d8); }}
+.cl-gray {{ background-image: linear-gradient(to bottom, #9da1b0, #656a7a); }}
+
+/* Grupy i wiersze (jedyna ramka w oknie — bez karty-w-karcie!) */
+.cl-group {{
+    background: {card};
+    border: 1px solid {line};
+    border-radius: 14px;
+    padding: 0;
+}}
+.cl-row {{
+    min-height: 52px;
+    padding: 8px 14px;
+    border-bottom: 1px solid {line};
+}}
+.cl-row.last {{
+    border-bottom: none;
+}}
+.cl-row.cl-slim {{
+    min-height: 44px;
+    padding: 6px 14px;
 }}
 
-window.macos-finder-window list.navigation-sidebar > row {{
-    border-radius: {ctrl_radius}px;
-    min-height: 32px;
-    padding: 4px 10px;
-    margin: 2px;
+/* Stopka z pełną linią */
+.cl-footer,
+window.crystal-portal-dialog .crystal-dialog-footer {{
+    border-top: 1px solid {line};
+    padding: 13px 20px;
+    background: {bg};
 }}
 
-window.macos-finder-window list.navigation-sidebar > row:hover {{
-    background: {tile_bg};
-}}
-
-window.macos-finder-window list.navigation-sidebar > row:selected {{
-    background: {sel_bg};
-    color: {sel_fg};
-    font-weight: 600;
-    box-shadow: inset 0 0 0 1px rgba({ar}, {ag}, {ab}, 0.45);
-}}
-
-window.macos-finder-window list.navigation-sidebar > row:selected .finder-sidebar-icon {{
-    color: {accent};
-}}
-
-window.macos-finder-window .finder-content-pane {{
-    background: transparent;
-}}
-
-window.macos-finder-window listview.finder-file-list {{
-    background: transparent;
-    padding: 6px 4px;
-}}
-
-window.macos-finder-window listview.finder-file-list > row {{
-    border-radius: {ctrl_radius}px;
-    margin: 1px 8px;
-    padding: 4px 10px;
+/* Przyciski Calcite (czysta specyficzność — bez :not(...), żeby .primary zawsze wygrywało!) */
+window.cl-window button.cl-btn {{
     min-height: 34px;
+    min-width: 32px;
+    padding: 0 18px;
+    border: none;
+    border-radius: 10px;
+    box-shadow: none;
+    background: {fill};
+    color: {fg};
+    font-weight: 600;
+    font-size: 13px;
+}}
+window.cl-window button.cl-btn:hover {{
+    background: rgba({ink}, 0.16);
+}}
+window.cl-window button.cl-btn:disabled {{
+    color: {dim};
+}}
+window.cl-window button.cl-btn.primary,
+window.cl-window button.suggested-action {{
+    background-image: linear-gradient(to bottom, shade({accent}, 1.12), {accent});
+    color: #ffffff;
+    border: none;
+    border-radius: 10px;
+    min-height: 34px;
+    padding: 0 18px;
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.22), 0 2px 8px rgba({ar}, {ag}, {ab}, 0.35);
+    font-weight: 600;
+    font-size: 13px;
+}}
+window.cl-window button.cl-btn.primary:hover,
+window.cl-window button.suggested-action:hover {{
+    background-image: linear-gradient(to bottom, shade({accent}, 1.20), shade({accent}, 1.06));
+}}
+window.cl-window button.cl-btn.primary:disabled,
+window.cl-window button.suggested-action:disabled {{
+    background-image: none;
+    background: rgba({ar}, {ag}, {ab}, 0.32);
+    color: rgba(255, 255, 255, 0.68);
+    box-shadow: none;
 }}
 
-window.macos-finder-window listview.finder-file-list > row:hover {{
-    background: {tile_bg};
+/* Dropdown (np. filtr typów plików w FileChooser) */
+window.cl-window dropdown > button {{
+    min-height: 32px;
+    border-radius: 10px;
+    background: {fill};
+    border: none;
+    color: {fg};
+    padding: 0 12px;
+    box-shadow: none;
+    font-weight: 500;
+}}
+window.cl-window dropdown > button:hover {{
+    background: rgba({ink}, 0.14);
 }}
 
-window.macos-finder-window listview.finder-file-list > row:selected {{
-    background: {sel_bg};
-    color: {sel_fg};
-    box-shadow: inset 0 0 0 1px rgba({ar}, {ag}, {ab}, 0.50);
+/* Przezroczyste przyciski ikon w pasku narzędzi (1:1 z Calcite .cl-icon) */
+window.cl-window button.cl-icon {{
+    min-width: 32px;
+    min-height: 32px;
+    padding: 0;
+    border: none;
+    border-radius: 10px;
+    box-shadow: none;
+    background: transparent;
+    color: {fg};
+}}
+window.cl-window button.cl-icon:hover {{
+    background: {hover};
+}}
+window.cl-window button.cl-icon:checked {{
+    background: {selected};
+}}
+window.cl-window button.cl-icon:disabled {{
+    opacity: 0.35;
 }}
 
-window.macos-finder-window .finder-file-name {{
+/* Przełącznik segmentowy (Okna / Ekrany) — jednoznacznie podświetlona aktywna zakładka */
+.cl-seg {{
+    background: {fill};
+    border-radius: 10px;
+    padding: 3px;
+}}
+window.cl-window button.cl-seg-btn {{
+    background: transparent;
+    color: {dim};
+    border: none;
+    border-radius: 8px;
+    box-shadow: none;
+    min-height: 28px;
+    padding: 0 14px;
+    font-size: 12.5px;
+    font-weight: 600;
+}}
+window.cl-window button.cl-seg-btn:hover {{
+    color: {fg};
+}}
+window.cl-window button.cl-seg-btn:checked {{
+    background: {card_elev};
+    color: {fg};
+    box-shadow: 0 1px 3px rgba(0, 0, 0, 0.26), 0 0 0 1px {line};
+}}
+
+/* Karty wyboru ekranu / okna (ScreenCast) */
+window.cl-window button.cl-sc-card {{
+    background: {card};
+    border: 1.5px solid {line};
+    border-radius: 14px;
+    padding: 9px;
+    box-shadow: none;
+    color: {fg};
+}}
+window.cl-window button.cl-sc-card:hover {{
+    background: {card_elev};
+    border-color: {line_hi};
+}}
+window.cl-window button.cl-sc-card:checked {{
+    background: {soft};
+    border-color: {accent};
+    box-shadow: 0 0 0 2px rgba({ar}, {ag}, {ab}, 0.22);
+}}
+
+/* Przełączniki macOS (1:1 z Calcite) */
+window.cl-window switch {{
+    background: {fill};
+    border: none;
+    box-shadow: none;
+    border-radius: 999px;
+    min-width: 38px;
+    min-height: 22px;
+    padding: 2px;
+}}
+window.cl-window switch:checked {{
+    background: {accent};
+}}
+window.cl-window switch > slider {{
+    min-width: 18px;
+    min-height: 18px;
+    margin: 0;
+    border: none;
+    border-radius: 999px;
+    background: #ffffff;
+    box-shadow: 0 1px 3px rgba(0, 0, 0, 0.30);
+}}
+window.cl-window switch > image {{
+    color: transparent;
+}}
+
+/* Pola tekstowe */
+window.cl-window entry,
+window.cl-window searchentry,
+.cl-field {{
+    background: {entry_bg};
+    color: {fg};
+    border: 1px solid {line_hi};
+    border-radius: 10px;
+    padding: 0 12px;
+    min-height: 34px;
+    box-shadow: none;
+}}
+window.cl-window entry:focus-within,
+window.cl-window searchentry:focus-within,
+.cl-field:focus-within {{
+    border-color: {accent};
+    box-shadow: 0 0 0 3px rgba({ar}, {ag}, {ab}, 0.20);
+}}
+
+/* Przewijanie i listy wewnątrz .cl-group */
+window.cl-window scrolledwindow.cl-clean-scroll,
+window.cl-window scrolledwindow.cl-clean-scroll viewport,
+window.cl-window scrolledwindow.crystal-glass-scroll,
+window.cl-window scrolledwindow.crystal-glass-scroll viewport,
+window.cl-window frame > border {{
+    background: transparent;
+    border: none;
+}}
+
+window.cl-window listbox.cl-list,
+window.cl-window listbox.crystal-glass-list {{
+    background: transparent;
+    padding: 0;
+}}
+window.cl-window listbox.cl-list > row,
+window.cl-window listbox.crystal-glass-list > row {{
+    min-height: 52px;
+    padding: 6px 14px;
+    border-bottom: 1px solid {line};
+    border-radius: 0;
+    margin: 0;
+    color: {fg};
+}}
+window.cl-window listbox.cl-list > row:last-child,
+window.cl-window listbox.crystal-glass-list > row:last-child {{
+    border-bottom: none;
+}}
+window.cl-window listbox.cl-list > row:hover,
+window.cl-window listbox.crystal-glass-list > row:hover {{
+    background: {hover};
+}}
+window.cl-window listbox.cl-list > row:selected,
+window.cl-window listbox.crystal-glass-list > row:selected {{
+    background: {soft};
+    color: {fg};
+    box-shadow: none;
+}}
+
+/* Checkboxy i radia */
+window.cl-window checkbutton {{
+    color: {fg};
+    padding: 2px 0;
+}}
+window.cl-window checkbutton check,
+window.cl-window checkbutton radio {{
+    background: {entry_bg};
+    border: 1px solid {line_hi};
+    border-radius: 6px;
+    min-width: 18px;
+    min-height: 18px;
+}}
+window.cl-window checkbutton radio {{
+    border-radius: 999px;
+}}
+window.cl-window checkbutton:checked check,
+window.cl-window checkbutton:checked radio {{
+    background-color: {accent};
+    border-color: {accent};
+    color: #ffffff;
+}}
+
+/* Panel boczny FileChooser (1:1 z calcite::Sidebar) */
+window.cl-window list.navigation-sidebar {{
+    background: transparent;
+    padding: 0;
+}}
+window.cl-window list.navigation-sidebar > row {{
+    min-height: 36px;
+    padding: 4px 8px;
+    margin: 1px 0;
+    border-radius: 10px;
+    border: none;
+    background: transparent;
+    color: {fg};
+    font-weight: 500;
+}}
+window.cl-window list.navigation-sidebar > row:hover {{
+    background: {hover};
+}}
+window.cl-window list.navigation-sidebar > row:selected {{
+    background: {selected};
+    color: {fg};
+    font-weight: 600;
+}}
+
+/* Lista plików FileChooser */
+window.cl-window listview.finder-file-list {{
+    background: transparent;
+    padding: 4px 8px;
+}}
+window.cl-window listview.finder-file-list > row {{
+    border-radius: 10px;
+    margin: 1px 6px;
+    padding: 5px 10px;
+    min-height: 38px;
+}}
+window.cl-window listview.finder-file-list > row:hover {{
+    background: {hover};
+}}
+window.cl-window listview.finder-file-list > row:selected {{
+    background: {soft};
+    color: {fg};
+}}
+window.cl-window .finder-file-name {{
     font-weight: 550;
-    font-size: 0.95em;
+    font-size: 13px;
+    color: {fg};
 }}
-
-window.macos-finder-window .finder-file-meta {{
-    font-size: 0.84em;
-    color: {fg_muted};
+window.cl-window .finder-file-meta {{
+    font-size: 12px;
+    color: {dim};
 }}
-
-window.macos-finder-window listview.finder-file-list > row:selected .finder-file-meta {{
+window.cl-window listview.finder-file-list > row:selected .finder-file-meta {{
     color: {sel_muted};
 }}
 
-window.macos-finder-window .finder-bottom-bar {{
-    background: {header_bg};
-    border-top: 1px solid {border_subtle};
-    padding: 10px 16px;
+/* Klikalny pasek ścieżki */
+window.cl-window button.cl-path-btn {{
+    min-height: 32px;
+    padding: 0 12px;
+    border-radius: 10px;
+    border: 1px solid {line};
+    background: {hover};
+    color: {dim};
+    font-size: 12.5px;
+    font-weight: 500;
+    box-shadow: none;
 }}
-
-window.macos-finder-window .finder-save-label {{
-    font-weight: 600;
-    font-size: 0.92em;
-    color: {fg_muted};
+window.cl-window button.cl-path-btn:hover {{
+    background: {fill};
+    color: {fg};
 }}
-
-window.macos-finder-window entry.finder-path-entry {{
-    min-height: 30px;
+window.cl-window entry.finder-path-entry {{
+    min-height: 32px;
     border-radius: 10px;
     padding: 0 10px;
-    font-size: 13px;
-    background: {header_bg};
-    border: 1px solid {border_subtle};
+    font-size: 12.5px;
 }}
 
-window.macos-finder-window entry.finder-path-entry:focus-within {{
-    border-color: {accent};
+window.cl-window .finder-save-label {{
+    font-size: 12.5px;
+    font-weight: 600;
+    color: {dim};
+}}
+window.cl-window .finder-ro-check {{
+    font-size: 12px;
+    color: {dim};
 }}
 
-window.macos-finder-window .finder-ro-check {{
-    font-size: 0.90em;
-    color: {fg_muted};
+window.cl-window popover > contents {{
+    background: {pop};
+    color: {fg};
+    border: 1px solid {line};
+    border-radius: 14px;
+    padding: 8px;
+    box-shadow: 0 8px 20px rgba(0, 0, 0, 0.35);
+}}
+
+window.cl-window scrollbar {{
+    background: transparent;
+    border: none;
+}}
+window.cl-window scrollbar slider {{
+    background: {fill};
+    border-radius: 999px;
+    min-width: 5px;
+    min-height: 5px;
 }}
 "#
     )

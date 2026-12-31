@@ -54,6 +54,8 @@ use crate::portals::lockdown::dbus::LockdownPortal;
 use crate::portals::notification::dbus::Notification;
 #[cfg(all(feature = "print", target_os = "linux"))]
 use crate::portals::print::dbus::Print;
+#[cfg(feature = "screen_cast")]
+use crate::portals::screen_cast::dbus::ScreenCast;
 #[cfg(feature = "settings")]
 use crate::portals::settings::dbus::SettingsPortal;
 #[cfg(feature = "usb")]
@@ -151,6 +153,8 @@ impl Portal {
         add!(DynamicLauncher::new(proxy, session_manager.clone()));
         #[cfg(all(feature = "print", target_os = "linux"))]
         add!(Print::new(proxy, session_manager.clone()));
+        #[cfg(feature = "screen_cast")]
+        add!(ScreenCast::new(proxy, session_manager.clone()));
         #[cfg(feature = "inhibit")]
         add!(Inhibit::new(session_manager.clone(), system_conn).await);
         #[cfg(feature = "settings")]
