@@ -1,30 +1,32 @@
 use {
-    crate::gui::{PortalDispatcher, UiError, UiProxy},
+    super::{
+        sidebar::{Location, Sidebar, show_error},
+        state::{self, SortKey, ViewState},
+        view::{self, Preview, Thumbnails, file_of, is_dir},
+    },
+    crate::gui::{
+        PortalDispatcher, UiError, UiProxy,
+        icons::{ToolbarIcon, toolbar_icon},
+    },
     gtk4::{
         Align, Box as GtkBox, Button, CheckButton, CustomFilter, CustomSorter, DirectoryList,
-        DropDown, Entry, EventControllerKey, FileFilter, FilterChange, FilterListModel, Image,
-        Label, ListBox, ListBoxRow, ListItem, ListView, MultiSelection, Ordering, Orientation,
-        PolicyType, Popover, RecentData, RecentManager, ScrolledWindow, SearchBar, SearchEntry, SelectionModel,
-        SignalListItemFactory, SingleSelection, SortListModel, SorterChange, StringList,
+        DropDown, Entry, EventControllerKey, FileFilter, FilterChange, FilterListModel,
+        GestureClick, GridView, Label, ListView, MultiSelection, Orientation, Overlay, Popover,
+        PropagationPhase, RecentData, RecentManager, Revealer, ScrolledWindow, SearchBar,
+        SearchEntry, SelectionModel, SingleSelection, SortListModel, SorterChange, StringList,
         ToggleButton, gdk,
-        gio::{self, prelude::ListModelExt},
+        gio::{self, prelude::*},
         glib::{self, MainContext},
-        prelude::{
-            BoxExt, ButtonExt, Cast, CheckButtonExt, EditableExt, EntryExt, FileExt, FilterExt,
-            GtkWindowExt, ListBoxRowExt, ListItemExt, ObjectExt, PopoverExt, RecentManagerExt,
-            SelectionModelExt, SorterExt, ToggleButtonExt, WidgetExt,
-        },
+        prelude::*,
     },
     libadwaita as adw,
-    libadwaita::prelude::{AdwDialogExt, AlertDialogExt},
+    libadwaita::prelude::{AdwDialogExt, AlertDialogExt, AlertDialogExtManual},
     rust_i18n::t,
     std::{
         borrow::Cow,
         cell::{Cell, RefCell},
-        cmp::Ordering as CmpOrdering,
-        fs,
-        path::PathBuf,
-        rc::Rc,
+        path::{Path, PathBuf},
+        rc::{Rc, Weak},
         time::Duration,
     },
     tokio::sync::{mpsc, oneshot::Receiver as OneshotReceiver},
@@ -104,165 +106,927 @@ pub fn effective_filters<'a>(
     }
 }
 
-#[derive(Clone)]
-struct SidebarPlace {
-    label: String,
-    glyph: crate::gui::icons::Glyph,
-    color: &'static str,
-    path: PathBuf,
+const ATTRIBUTES: &str = "standard::name,standard::display-name,standard::type,standard::size,\
+                          standard::is-hidden,standard::content-type,time::modified";
+const RECENT_LIMIT: usize = 60;
+
+/// Po czym przefiltrować listę; czytane przez `CustomFilter`.
+struct Criteria {
+    hidden: Cell<bool>,
+    query: RefCell<String>,
+    filter: Cell<Option<usize>>,
+    filters: Vec<FileFilter>,
+    directories_only: bool,
 }
 
-fn collect_sidebar_places() -> Vec<SidebarPlace> {
-    use crate::gui::icons::Glyph;
+impl Criteria {
+    fn matches(&self, info: &gio::FileInfo) -> bool {
+        let name = info.display_name();
+        if !self.hidden.get() && (info.is_hidden() || name.starts_with('.')) {
+            return false;
+        }
+        if self.directories_only && !is_dir(info) {
+            return false;
+        }
+        let query = self.query.borrow();
+        if !query.is_empty() && !name.to_lowercase().contains(query.as_str()) {
+            return false;
+        }
+        is_dir(info)
+            || self
+                .filter
+                .get()
+                .and_then(|i| self.filters.get(i))
+                .is_none_or(|f| f.match_(info))
+    }
+}
 
-    let mut places = Vec::new();
-    let home = glib::home_dir();
+struct Order {
+    view: Cell<ViewState>,
+    /// W „Ostatnich” domyślnie zostaje kolejność od najnowszego użycia.
+    keep: Cell<bool>,
+}
 
-    places.push(SidebarPlace {
-        label: "Domowy".into(),
-        glyph: Glyph::Home,
-        color: "blue",
-        path: home.clone(),
-    });
+enum ChoiceWidget {
+    Toggle(CheckButton),
+    Pick(DropDown, Vec<String>),
+}
 
-    let specials = [
-        (glib::UserDirectory::Desktop, "Pulpit", Glyph::Desktop, "violet"),
-        (glib::UserDirectory::Documents, "Dokumenty", Glyph::Documents, "orange"),
-        (glib::UserDirectory::Downloads, "Pobrane", Glyph::Downloads, "green"),
-        (glib::UserDirectory::Pictures, "Obrazy", Glyph::Pictures, "violet"),
-        (glib::UserDirectory::Music, "Muzyka", Glyph::Music, "orange"),
-        (glib::UserDirectory::Videos, "Wideo", Glyph::Videos, "blue"),
-    ];
+struct Browser {
+    window: gtk4::Window,
+    location: RefCell<Location>,
+    back: RefCell<Vec<Location>>,
+    forward: RefCell<Vec<Location>>,
 
-    for (dir_type, polish_name, glyph, color) in specials {
-        if let Some(path) = glib::user_special_dir(dir_type)
-            && path.exists()
-            && !places.iter().any(|p| p.path == path)
+    dir_list: DirectoryList,
+    recent: gio::ListStore,
+    criteria: Rc<Criteria>,
+    order: Rc<Order>,
+    filter: CustomFilter,
+    filter_model: FilterListModel,
+    sorter: CustomSorter,
+    model: SortListModel,
+    selection: SelectionModel,
+
+    sidebar: RefCell<Option<Sidebar>>,
+    nav_back: Button,
+    nav_forward: Button,
+    nav_up: Button,
+    path_stack: gtk4::Stack,
+    crumbs: GtkBox,
+    path_entry: Entry,
+    new_folder: Button,
+    search_bar: SearchBar,
+    search_entry: SearchEntry,
+    columns: Vec<(SortKey, &'static str, Button)>,
+    views: gtk4::Stack,
+    list_view: ListView,
+    grid_view: GridView,
+    content: GtkBox,
+    empty: Label,
+    status: Label,
+    preview: Preview,
+    preview_revealer: Revealer,
+    view_buttons: (ToggleButton, ToggleButton),
+    hidden_button: ToggleButton,
+    preview_button: ToggleButton,
+
+    filename: Option<Entry>,
+    choices: Vec<(String, ChoiceWidget)>,
+    accept: Button,
+    read_only: CheckButton,
+
+    offered: Vec<Filter>,
+    save: bool,
+    directory: bool,
+    app_id: String,
+    send: crate::gui::UiDispatcher<Result<FileChooserResult, UiError>>,
+    done: mpsc::Sender<()>,
+    finished: Cell<bool>,
+}
+
+/// Podłącza sygnał tak, żeby widżet nie trzymał okna przy życiu.
+fn with<T>(browser: &Rc<Browser>, f: impl Fn(&Rc<Browser>, &T) + 'static) -> impl Fn(&T) + 'static {
+    let weak: Weak<Browser> = Rc::downgrade(browser);
+    move |widget| {
+        if let Some(browser) = weak.upgrade() {
+            f(&browser, widget);
+        }
+    }
+}
+
+impl Browser {
+    // --- Nawigacja ---------------------------------------------------------
+
+    fn navigate(self: &Rc<Self>, target: Location, record: bool) {
+        if let Location::Dir(path) = &target
+            && !path.is_dir()
         {
-            places.push(SidebarPlace {
-                label: polish_name.to_owned(),
-                glyph,
-                color,
-                path,
-            });
+            return;
+        }
+        let previous = self.location.borrow().clone();
+        if previous == target {
+            return;
+        }
+        if record {
+            self.back.borrow_mut().push(previous);
+            self.forward.borrow_mut().clear();
+        }
+        *self.location.borrow_mut() = target;
+        self.search_entry.set_text("");
+        self.search_bar.set_search_mode(false);
+        self.selection.unselect_all();
+        self.load();
+    }
+
+    fn go_dir(self: &Rc<Self>, path: PathBuf) {
+        self.navigate(Location::Dir(path), true);
+    }
+
+    fn go_back(self: &Rc<Self>) {
+        let Some(target) = self.back.borrow_mut().pop() else {
+            return;
+        };
+        self.forward
+            .borrow_mut()
+            .push(self.location.borrow().clone());
+        self.navigate(target, false);
+    }
+
+    fn go_forward(self: &Rc<Self>) {
+        let Some(target) = self.forward.borrow_mut().pop() else {
+            return;
+        };
+        self.back.borrow_mut().push(self.location.borrow().clone());
+        self.navigate(target, false);
+    }
+
+    fn go_up(self: &Rc<Self>) {
+        if let Some(parent) = self
+            .current_dir()
+            .and_then(|d| d.parent().map(Path::to_path_buf))
+        {
+            self.go_dir(parent);
         }
     }
 
-    // Zakładki GTK użytkownika (jeśli istnieją)
-    let bookmarks_path = glib::user_config_dir().join("gtk-3.0/bookmarks");
-    if let Ok(contents) = fs::read_to_string(&bookmarks_path) {
-        for line in contents.lines() {
-            let line = line.trim();
-            if line.is_empty() {
+    fn current_dir(&self) -> Option<PathBuf> {
+        match &*self.location.borrow() {
+            Location::Dir(path) => Some(path.clone()),
+            Location::Recent => None,
+        }
+    }
+
+    /// Wczytuje bieżące miejsce i odświeża wszystko, co je pokazuje.
+    fn load(self: &Rc<Self>) {
+        let location = self.location.borrow().clone();
+        match &location {
+            Location::Dir(path) => {
+                self.order.keep.set(false);
+                self.filter_model.set_model(Some(&self.dir_list));
+                self.dir_list.set_file(Some(&gio::File::for_path(path)));
+                self.path_entry.set_text(&path.display().to_string());
+            }
+            Location::Recent => {
+                self.order.keep.set(true);
+                fill_recent(&self.recent);
+                self.filter_model.set_model(Some(&self.recent));
+            }
+        }
+        self.sorter.changed(SorterChange::Different);
+        self.path_stack.set_visible_child_name("crumbs");
+        self.nav_back.set_sensitive(!self.back.borrow().is_empty());
+        self.nav_forward
+            .set_sensitive(!self.forward.borrow().is_empty());
+        self.nav_up
+            .set_sensitive(self.current_dir().is_some_and(|d| d.parent().is_some()));
+        self.new_folder.set_sensitive(self.current_dir().is_some());
+        if let Some(sidebar) = self.sidebar.borrow().as_ref() {
+            sidebar.set_current(&location);
+        }
+        self.update_crumbs();
+        self.update_columns();
+        self.update_state();
+    }
+
+    /// Po zmianie na dysku, której lista sama nie zauważy.
+    fn reload(self: &Rc<Self>) {
+        if let Some(dir) = self.current_dir() {
+            self.dir_list.set_file(gio::File::NONE);
+            self.dir_list.set_file(Some(&gio::File::for_path(dir)));
+        } else {
+            fill_recent(&self.recent);
+        }
+    }
+
+    fn update_crumbs(self: &Rc<Self>) {
+        while let Some(child) = self.crumbs.first_child() {
+            self.crumbs.remove(&child);
+        }
+        let steps = self
+            .current_dir()
+            .map(|d| crumb_steps(&d, &glib::home_dir()))
+            .unwrap_or_else(|| vec![("Ostatnie".to_owned(), None)]);
+        let count = steps.len();
+        for (index, (name, path)) in steps.into_iter().enumerate() {
+            // Przy głębokich ścieżkach zostaje początek i dwa ostatnie poziomy.
+            if count > 4 && index > 0 && index < count - 2 {
+                if index == 1 {
+                    self.crumbs.append(&crumb_separator());
+                    let dots = Label::new(Some("…"));
+                    dots.add_css_class("cl-dim");
+                    self.crumbs.append(&dots);
+                }
                 continue;
             }
-            let (uri, custom_label) = match line.split_once(' ') {
-                Some((u, l)) => (u, Some(l.trim())),
-                None => (line, None),
+            if index > 0 {
+                self.crumbs.append(&crumb_separator());
+            }
+            let label = Label::new(Some(&name));
+            label.set_ellipsize(gtk4::pango::EllipsizeMode::Middle);
+            label.set_max_width_chars(18);
+            let button = Button::new();
+            button.set_child(Some(&label));
+            button.add_css_class("fc-crumb");
+            if index + 1 == count {
+                button.add_css_class("current");
+            }
+            if let Some(path) = path {
+                button.connect_clicked(with(self, move |b, _| b.go_dir(path.clone())));
+            }
+            self.crumbs.append(&button);
+        }
+    }
+
+    fn edit_path(&self) {
+        let dir = self.current_dir().unwrap_or_else(glib::home_dir);
+        self.path_entry.set_text(&dir.display().to_string());
+        self.path_stack.set_visible_child_name("edit");
+        self.path_entry.grab_focus();
+        self.path_entry.select_region(0, -1);
+    }
+
+    // --- Widok ---------------------------------------------------------------
+
+    fn set_view(&self, change: impl FnOnce(&mut ViewState)) {
+        let mut view = self.order.view.get();
+        change(&mut view);
+        self.order.view.set(view);
+        view.save();
+    }
+
+    fn sort_by(&self, key: SortKey) {
+        let keep = self.order.keep.replace(false);
+        self.set_view(|v| {
+            if v.sort == key && !keep {
+                v.ascending = !v.ascending;
+            } else {
+                v.sort = key;
+                // Przy rozmiarze i dacie najpierw chce się widzieć największe i najnowsze.
+                v.ascending = key == SortKey::Name;
+            }
+        });
+        self.sorter.changed(SorterChange::Different);
+        self.update_columns();
+    }
+
+    fn update_columns(&self) {
+        let view = self.order.view.get();
+        for (key, title, button) in &self.columns {
+            let current = view.sort == *key && !self.order.keep.get();
+            if current {
+                button.add_css_class("current");
+            } else {
+                button.remove_css_class("current");
+            }
+            let arrow = match (current, view.ascending) {
+                (false, _) => "",
+                (true, true) => "  ↑",
+                (true, false) => "  ↓",
             };
-            let file = gio::File::for_uri(uri);
-            if let Some(path) = file.path()
-                && path.exists()
-                && !places.iter().any(|p| p.path == path)
-            {
-                let label = custom_label
-                    .filter(|l| !l.is_empty())
-                    .map(str::to_owned)
-                    .or_else(|| {
-                        path.file_name()
-                            .and_then(|n| n.to_str())
-                            .map(str::to_owned)
-                    })
-                    .unwrap_or_else(|| path.display().to_string());
-                places.push(SidebarPlace {
-                    label,
-                    glyph: Glyph::Folder,
-                    color: "blue",
-                    path,
-                });
+            if let Some(label) = button.child().and_downcast::<Label>() {
+                label.set_text(&format!("{title}{arrow}"));
             }
         }
     }
 
-    places.push(SidebarPlace {
-        label: "Komputer".into(),
-        glyph: Glyph::Computer,
-        color: "gray",
-        path: PathBuf::from("/"),
-    });
-
-    places
-}
-
-fn format_size(size: i64, is_dir: bool) -> String {
-    if is_dir {
-        return "—".into();
+    fn apply_view(&self) {
+        let view = self.order.view.get();
+        self.views
+            .set_visible_child_name(if view.grid { "grid" } else { "list" });
+        self.preview_revealer.set_reveal_child(view.preview);
     }
-    let s = size.max(0) as f64;
-    if s < 1024.0 {
-        format!("{size} B")
-    } else if s < 1024.0 * 1024.0 {
-        format!("{:.1} KB", s / 1024.0)
-    } else if s < 1024.0 * 1024.0 * 1024.0 {
-        format!("{:.1} MB", s / (1024.0 * 1024.0))
-    } else {
-        format!("{:.2} GB", s / (1024.0 * 1024.0 * 1024.0))
-    }
-}
 
-fn format_mtime(info: &gio::FileInfo) -> String {
-    let Some(dt) = info.modification_date_time() else {
-        return String::new();
-    };
-    if let Ok(now) = glib::DateTime::now_local() {
-        let same_day = dt.year() == now.year()
-            && dt.month() == now.month()
-            && dt.day_of_month() == now.day_of_month();
-        if same_day {
-            return dt
-                .format("%H:%M")
-                .map(|s| format!("Dziś, {s}"))
-                .unwrap_or_default();
+    fn selected(&self) -> Vec<gio::FileInfo> {
+        let bitset = self.selection.selection();
+        (0..bitset.size())
+            .filter_map(|i| self.model.item(bitset.nth(i as u32)))
+            .filter_map(|o| o.downcast::<gio::FileInfo>().ok())
+            .collect()
+    }
+
+    /// Przycisk zatwierdzający, pasek stanu, podgląd i napis o pustym folderze.
+    fn update_state(&self) {
+        let selected = self.selected();
+        let in_dir = self.current_dir().is_some();
+        self.accept
+            .set_sensitive(if let Some(entry) = &self.filename {
+                in_dir && !entry.text().trim().is_empty()
+            } else if self.directory {
+                in_dir || selected.iter().any(is_dir)
+            } else {
+                selected.iter().any(|i| !is_dir(i))
+            });
+
+        let total = self.model.n_items();
+        let mut parts = vec![view::plural(total, "element", "elementy", "elementów")];
+        if !selected.is_empty() {
+            let bytes: i64 = selected
+                .iter()
+                .filter(|i| !is_dir(i))
+                .map(|i| i.size())
+                .sum();
+            let mut text = format!("zaznaczone: {}", selected.len());
+            if bytes > 0 {
+                text.push_str(&format!(" ({})", view::format_size(bytes)));
+            }
+            parts.push(text);
         }
-        let yesterday = now.add_days(-1);
-        if let Ok(y) = yesterday
-            && dt.year() == y.year()
-            && dt.month() == y.month()
-            && dt.day_of_month() == y.day_of_month()
+        if let Some(free) = self.current_dir().and_then(|d| free_space(&d)) {
+            parts.push(format!("{} wolne", glib::format_size(free)));
+        }
+        self.status.set_text(&parts.join("  ·  "));
+
+        if self.order.view.get().preview {
+            self.preview.show(selected.first());
+        }
+
+        let loading = in_dir && self.dir_list.is_loading();
+        let error = in_dir.then(|| self.dir_list.error()).flatten();
+        let message = if let Some(error) = error {
+            Some(format!("Nie można otworzyć folderu\n{error}"))
+        } else if total > 0 || loading {
+            None
+        } else if !self.criteria.query.borrow().is_empty() {
+            Some("Nic nie pasuje do wyszukiwania".to_owned())
+        } else if in_dir {
+            Some("Ten folder jest pusty".to_owned())
+        } else {
+            Some("Nie ma jeszcze ostatnio używanych plików".to_owned())
+        };
+        self.empty.set_visible(message.is_some());
+        self.empty.set_text(message.as_deref().unwrap_or_default());
+    }
+
+    // --- Działania na plikach ------------------------------------------------
+
+    fn activate(self: &Rc<Self>, position: u32) {
+        let Some(info) = self
+            .model
+            .item(position)
+            .and_then(|o| o.downcast::<gio::FileInfo>().ok())
+        else {
+            return;
+        };
+        if is_dir(&info) {
+            if let Some(path) = file_of(&info).and_then(|f| f.path()) {
+                self.go_dir(path);
+            }
+        } else if let Some(entry) = &self.filename {
+            entry.set_text(&info.display_name());
+            self.accept_clicked();
+        } else {
+            self.selection.select_item(position, true);
+            self.accept_clicked();
+        }
+    }
+
+    fn accept_clicked(self: &Rc<Self>) {
+        if let Some(entry) = &self.filename {
+            let name = entry.text().trim().to_owned();
+            let Some(dir) = self.current_dir() else {
+                return;
+            };
+            if name.is_empty() {
+                return;
+            }
+            let path = dir.join(&name);
+            if path.is_dir() {
+                // Nazwa folderu: wejdź do niego, zamiast go nadpisywać.
+                self.go_dir(path);
+            } else if path.exists() {
+                self.confirm_replace(path);
+            } else {
+                self.finish(Some(vec![gio::File::for_path(path).uri().into()]));
+            }
+            return;
+        }
+
+        let mut uris: Vec<String> = self
+            .selected()
+            .iter()
+            .filter(|i| is_dir(i) == self.directory)
+            .filter_map(file_of)
+            .map(|f| f.uri().into())
+            .collect();
+        if uris.is_empty()
+            && self.directory
+            && let Some(dir) = self.current_dir()
         {
-            return dt
-                .format("%H:%M")
-                .map(|s| format!("Wczoraj, {s}"))
-                .unwrap_or_default();
+            uris.push(gio::File::for_path(dir).uri().into());
+        }
+        if !uris.is_empty() {
+            self.finish(Some(uris));
         }
     }
-    dt.format("%Y-%m-%d")
-        .map(|s| s.to_string())
-        .unwrap_or_default()
-}
 
-fn info_is_dir(info: &gio::FileInfo) -> bool {
-    info.file_type() == gio::FileType::Directory
-}
-
-fn info_file(info: &gio::FileInfo) -> Option<gio::File> {
-    info.attribute_object("standard::file")
-        .and_then(|o| o.downcast::<gio::File>().ok())
-}
-
-fn is_hidden_info(info: &gio::FileInfo) -> bool {
-    info.is_hidden()
-        || info
-            .name()
-            .to_str()
-            .is_some_and(|name| name.starts_with('.'))
-}
-
-fn matches_file_filter(info: &gio::FileInfo, filter: &FileFilter) -> bool {
-    if info_is_dir(info) {
-        return true;
+    fn confirm_replace(self: &Rc<Self>, path: PathBuf) {
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let alert = adw::AlertDialog::new(
+            Some(&format!("Zastąpić „{name}”?")),
+            Some("Taki plik już istnieje. Jego zawartość zostanie nadpisana."),
+        );
+        alert.add_responses(&[("cancel", "Anuluj"), ("replace", "Zastąp")]);
+        alert.set_response_appearance("replace", adw::ResponseAppearance::Destructive);
+        alert.set_default_response(Some("cancel"));
+        alert.set_close_response("cancel");
+        let weak = Rc::downgrade(self);
+        alert.connect_response(Some("replace"), move |_, _| {
+            if let Some(browser) = weak.upgrade() {
+                browser.finish(Some(vec![gio::File::for_path(&path).uri().into()]));
+            }
+        });
+        alert.present(Some(&self.window));
     }
-    filter.match_(info)
+
+    /// `None` to rezygnacja; odpowiedź idzie do programu dokładnie raz.
+    fn finish(self: &Rc<Self>, uris: Option<Vec<String>>) {
+        if self.finished.replace(true) {
+            return;
+        }
+        let result = match uris {
+            None => Err(UiError::Rejected),
+            Some(uris) => {
+                add_recent(&self.app_id, &uris);
+                if let Some(dir) = self.current_dir() {
+                    state::remember_dir(&self.app_id, &dir);
+                }
+                let choices = (!self.choices.is_empty()).then(|| {
+                    self.choices
+                        .iter()
+                        .map(|(id, widget)| FinalChoice {
+                            id: id.clone(),
+                            variant_id: match widget {
+                                ChoiceWidget::Toggle(check) => check.is_active().to_string(),
+                                ChoiceWidget::Pick(list, ids) => ids
+                                    .get(list.selected() as usize)
+                                    .cloned()
+                                    .unwrap_or_default(),
+                            },
+                        })
+                        .collect()
+                });
+                Ok(FileChooserResult {
+                    uris,
+                    current_filter: self
+                        .criteria
+                        .filter
+                        .get()
+                        .and_then(|i| self.offered.get(i))
+                        .cloned(),
+                    final_choices: choices,
+                    writeable: self.save || self.directory || !self.read_only.is_active(),
+                })
+            }
+        };
+        let _ = self.send.dispatch(result);
+        self.window.close();
+        let _ = self.done.try_send(());
+    }
+
+    fn bookmark(self: &Rc<Self>, path: &Path) {
+        if let Err(err) = state::add_bookmark(path) {
+            show_error(&self.window, "Nie udało się dodać zakładki", &err);
+        } else if let Some(sidebar) = self.sidebar.borrow().as_ref() {
+            sidebar.rebuild();
+        }
+    }
+
+    fn create_folder(self: &Rc<Self>, anchor: &impl IsA<gtk4::Widget>) {
+        let Some(dir) = self.current_dir() else {
+            return;
+        };
+        let weak = Rc::downgrade(self);
+        prompt(anchor, None, "Nowy folder", "", "Utwórz", move |name| {
+            let Some(browser) = weak.upgrade() else {
+                return;
+            };
+            let target = dir.join(&name);
+            match std::fs::create_dir(&target) {
+                Ok(()) => browser.go_dir(target),
+                Err(err) => show_error(&browser.window, "Nie udało się utworzyć folderu", &err),
+            }
+        });
+    }
+
+    fn rename(self: &Rc<Self>, info: &gio::FileInfo, at: Option<gdk::Rectangle>) {
+        let Some(file) = file_of(info) else { return };
+        let weak = Rc::downgrade(self);
+        prompt(
+            &self.content,
+            at,
+            "Zmień nazwę",
+            &info.display_name(),
+            "Zmień",
+            move |name| {
+                let Some(browser) = weak.upgrade() else {
+                    return;
+                };
+                match file.set_display_name(&name, gio::Cancellable::NONE) {
+                    Ok(_) => browser.reload(),
+                    Err(err) => show_error(&browser.window, "Nie udało się zmienić nazwy", &err),
+                }
+            },
+        );
+    }
+
+    fn trash(self: &Rc<Self>, files: &[gio::File]) {
+        for file in files {
+            if let Err(err) = file.trash(gio::Cancellable::NONE) {
+                show_error(&self.window, "Nie udało się przenieść do kosza", &err);
+                break;
+            }
+        }
+        self.reload();
+    }
+
+    fn file_menu(self: &Rc<Self>, widget: &GtkBox, position: u32, x: f64, y: f64) {
+        let Some(info) = self
+            .model
+            .item(position)
+            .and_then(|o| o.downcast::<gio::FileInfo>().ok())
+        else {
+            return;
+        };
+        if !self.selection.is_selected(position) {
+            self.selection.select_item(position, true);
+        }
+        let Some(point) = widget.compute_point(
+            &self.content,
+            &gtk4::graphene::Point::new(x as f32, y as f32),
+        ) else {
+            return;
+        };
+        let at = gdk::Rectangle::new(point.x() as i32, point.y() as i32, 1, 1);
+        let path = file_of(&info).and_then(|f| f.path());
+        let many = self.selected().len() > 1;
+
+        let mut menu = Menu::default();
+        if !many {
+            menu.add("Otwórz", with_unit(self, move |b| b.activate(position)));
+            if let Some(path) = path.clone().filter(|_| is_dir(&info)) {
+                menu.add(
+                    "Dodaj do zakładek",
+                    with_unit(self, move |b| b.bookmark(&path)),
+                );
+            }
+        }
+        if let Some(path) = path.filter(|_| !many) {
+            menu.add(
+                "Kopiuj ścieżkę",
+                with_unit(self, move |b| {
+                    b.window.clipboard().set_text(&path.display().to_string());
+                }),
+            );
+        }
+        if !many {
+            let info = info.clone();
+            menu.add(
+                "Zmień nazwę…",
+                with_unit(self, move |b| b.rename(&info, Some(at))),
+            );
+        }
+        let files: Vec<gio::File> = self.selected().iter().filter_map(file_of).collect();
+        menu.add(
+            "Przenieś do kosza",
+            with_unit(self, move |b| b.trash(&files)),
+        );
+        menu.popup(&self.content, at);
+    }
+
+    fn folder_menu(self: &Rc<Self>, x: f64, y: f64) {
+        let Some(dir) = self.current_dir() else {
+            return;
+        };
+        let at = gdk::Rectangle::new(x as i32, y as i32, 1, 1);
+        let mut menu = Menu::default();
+        menu.add(
+            "Nowy folder",
+            with_unit(self, move |b| b.create_folder(&b.new_folder)),
+        );
+        menu.add(
+            if self.criteria.hidden.get() {
+                "Ukryj ukryte pliki"
+            } else {
+                "Pokaż ukryte pliki"
+            },
+            with_unit(self, |b| {
+                b.hidden_button.set_active(!b.hidden_button.is_active());
+            }),
+        );
+        menu.add(
+            "Dodaj ten folder do zakładek",
+            with_unit(self, move |b| b.bookmark(&dir)),
+        );
+        menu.popup(&self.content, at);
+    }
+
+    fn key(self: &Rc<Self>, key: gdk::Key, mods: gdk::ModifierType) -> glib::Propagation {
+        let ctrl = mods.contains(gdk::ModifierType::CONTROL_MASK);
+        let alt = mods.contains(gdk::ModifierType::ALT_MASK);
+        match key.to_lower() {
+            gdk::Key::Escape => {
+                if self.path_stack.visible_child_name().as_deref() == Some("edit") {
+                    self.path_stack.set_visible_child_name("crumbs");
+                } else if self.search_bar.is_search_mode() {
+                    self.search_entry.set_text("");
+                    self.search_bar.set_search_mode(false);
+                } else {
+                    self.finish(None);
+                }
+            }
+            gdk::Key::l if ctrl => self.edit_path(),
+            gdk::Key::f if ctrl => {
+                self.search_bar.set_search_mode(true);
+                self.search_entry.grab_focus();
+            }
+            gdk::Key::h if ctrl => self
+                .hidden_button
+                .set_active(!self.hidden_button.is_active()),
+            gdk::Key::i if ctrl => self
+                .preview_button
+                .set_active(!self.preview_button.is_active()),
+            gdk::Key::_1 if ctrl => self.view_buttons.0.set_active(true),
+            gdk::Key::_2 if ctrl => self.view_buttons.1.set_active(true),
+            gdk::Key::d if ctrl => {
+                if let Some(dir) = self.current_dir() {
+                    self.bookmark(&dir);
+                }
+            }
+            gdk::Key::n if ctrl && mods.contains(gdk::ModifierType::SHIFT_MASK) => {
+                self.create_folder(&self.new_folder);
+            }
+            gdk::Key::Up if alt => self.go_up(),
+            gdk::Key::Left if alt => self.go_back(),
+            gdk::Key::Right if alt => self.go_forward(),
+            gdk::Key::F5 => self.reload(),
+            gdk::Key::F2 => {
+                if let Some(info) = self.selected().first() {
+                    self.rename(info, None);
+                }
+            }
+            _ => return glib::Propagation::Proceed,
+        }
+        glib::Propagation::Stop
+    }
+}
+
+fn with_unit(browser: &Rc<Browser>, f: impl Fn(&Rc<Browser>) + 'static) -> impl Fn() + 'static {
+    let weak = Rc::downgrade(browser);
+    move || {
+        if let Some(browser) = weak.upgrade() {
+            f(&browser);
+        }
+    }
+}
+
+/// Menu pod prawym przyciskiem.
+#[derive(Default)]
+struct Menu {
+    items: Vec<(&'static str, MenuAction)>,
+}
+
+type MenuAction = Box<dyn Fn()>;
+
+impl Menu {
+    fn add(&mut self, label: &'static str, action: impl Fn() + 'static) {
+        self.items.push((label, Box::new(action)));
+    }
+
+    fn popup(self, parent: &impl IsA<gtk4::Widget>, at: gdk::Rectangle) {
+        let column = GtkBox::new(Orientation::Vertical, 1);
+        let popover = Popover::new();
+        popover.set_has_arrow(false);
+        popover.set_halign(Align::Start);
+        for (text, action) in self.items {
+            let label = Label::new(Some(text));
+            label.set_xalign(0.0);
+            let button = Button::new();
+            button.set_child(Some(&label));
+            button.add_css_class("fc-menu-item");
+            let weak = popover.downgrade();
+            button.connect_clicked(move |_| {
+                if let Some(popover) = weak.upgrade() {
+                    popover.popdown();
+                }
+                action();
+            });
+            column.append(&button);
+        }
+        popover.set_child(Some(&column));
+        popover.set_parent(parent);
+        popover.set_pointing_to(Some(&at));
+        popover.connect_closed(unparent_later);
+        popover.popup();
+    }
+}
+
+fn unparent_later(popover: &Popover) {
+    let popover = popover.clone();
+    glib::idle_add_local_once(move || popover.unparent());
+}
+
+/// Małe pole z jednym pytaniem o nazwę.
+fn prompt(
+    parent: &impl IsA<gtk4::Widget>,
+    at: Option<gdk::Rectangle>,
+    title: &str,
+    initial: &str,
+    action: &str,
+    done: impl Fn(String) + 'static,
+) {
+    let popover = Popover::new();
+    let column = GtkBox::new(Orientation::Vertical, 8);
+    let heading = Label::new(Some(title));
+    heading.set_xalign(0.0);
+    heading.add_css_class("cl-name");
+    let entry = Entry::new();
+    entry.set_text(initial);
+    entry.set_width_chars(24);
+    let button = Button::with_label(action);
+    button.add_css_class("cl-btn");
+    button.add_css_class("primary");
+    column.append(&heading);
+    column.append(&entry);
+    column.append(&button);
+    popover.set_child(Some(&column));
+    popover.set_parent(parent);
+    if let Some(at) = at {
+        popover.set_pointing_to(Some(&at));
+    }
+    popover.connect_closed(unparent_later);
+
+    let run = {
+        let entry = entry.downgrade();
+        let popover = popover.downgrade();
+        Rc::new(move || {
+            let (Some(entry), Some(popover)) = (entry.upgrade(), popover.upgrade()) else {
+                return;
+            };
+            let name = entry.text().trim().to_owned();
+            if name.is_empty() || name == "." || name == ".." || name.contains('/') {
+                return;
+            }
+            popover.popdown();
+            done(name);
+        })
+    };
+    let activate = run.clone();
+    button.connect_clicked(move |_| run());
+    entry.connect_activate(move |_| activate());
+    popover.popup();
+    entry.grab_focus();
+    // Zaznacz samą nazwę, bez rozszerzenia.
+    let stem = initial
+        .rfind('.')
+        .filter(|i| *i > 0)
+        .map_or(-1, |i| initial[..i].chars().count() as i32);
+    entry.select_region(0, stem);
+}
+
+/// Kolejne poziomy ścieżki: nazwa i folder, do którego prowadzi.
+fn crumb_steps(path: &Path, home: &Path) -> Vec<(String, Option<PathBuf>)> {
+    let (mut current, first, rest) = match path.strip_prefix(home) {
+        Ok(rest) => (home.to_path_buf(), "Domowy", rest),
+        Err(_) => (
+            PathBuf::from("/"),
+            "Komputer",
+            path.strip_prefix("/").unwrap_or(path),
+        ),
+    };
+    let mut steps = vec![(first.to_owned(), Some(current.clone()))];
+    for part in rest.components() {
+        current.push(part);
+        steps.push((
+            part.as_os_str().to_string_lossy().into_owned(),
+            Some(current.clone()),
+        ));
+    }
+    steps
+}
+
+fn crumb_separator() -> Label {
+    let separator = Label::new(Some("›"));
+    separator.add_css_class("cl-dim");
+    separator
+}
+
+fn free_space(dir: &Path) -> Option<u64> {
+    let info = gio::File::for_path(dir)
+        .query_filesystem_info("filesystem::free", gio::Cancellable::NONE)
+        .ok()?;
+    info.has_attribute("filesystem::free")
+        .then(|| info.attribute_uint64("filesystem::free"))
+}
+
+fn fill_recent(store: &gio::ListStore) {
+    store.remove_all();
+    let mut items = RecentManager::default().items();
+    items.sort_by_key(|i| std::cmp::Reverse(i.visited().to_unix()));
+    let infos: Vec<gio::FileInfo> = items
+        .iter()
+        .filter_map(|item| {
+            let file = gio::File::for_uri(&item.uri());
+            if !file.path()?.is_file() {
+                return None;
+            }
+            let info = file
+                .query_info(
+                    ATTRIBUTES,
+                    gio::FileQueryInfoFlags::NONE,
+                    gio::Cancellable::NONE,
+                )
+                .ok()?;
+            info.set_attribute_object("standard::file", &file);
+            Some(info)
+        })
+        .take(RECENT_LIMIT)
+        .collect();
+    store.extend_from_slice(&infos);
+}
+
+fn icon_button(icon: ToolbarIcon, is_light: bool, tooltip: &str) -> Button {
+    let button = Button::new();
+    button.add_css_class("cl-icon");
+    button.set_child(Some(&toolbar_icon(icon, is_light, 16)));
+    button.set_tooltip_text(Some(tooltip));
+    button
+}
+
+fn icon_toggle(icon: ToolbarIcon, is_light: bool, tooltip: &str, active: bool) -> ToggleButton {
+    let button = ToggleButton::new();
+    button.add_css_class("cl-icon");
+    button.set_child(Some(&toolbar_icon(icon, is_light, 16)));
+    button.set_tooltip_text(Some(tooltip));
+    button.set_active(active);
+    button
+}
+
+fn column_button(title: &'static str, width: Option<i32>) -> Button {
+    let label = Label::new(Some(title));
+    label.set_xalign(if width.is_some() { 1.0 } else { 0.0 });
+    let button = Button::new();
+    button.set_child(Some(&label));
+    button.add_css_class("fc-column");
+    match width {
+        Some(width) => button.set_width_request(width + 6),
+        None => button.set_hexpand(true),
+    }
+    button
+}
+
+/// Dodatkowe pytania od programu (np. kodowanie znaków).
+fn build_choices(choices: Vec<Choice>, into: &GtkBox) -> Vec<(String, ChoiceWidget)> {
+    choices
+        .into_iter()
+        .map(|choice| {
+            if choice.variants.is_empty() {
+                let check = CheckButton::with_label(&choice.label);
+                check.set_active(choice.default == "true");
+                into.append(&check);
+                return (choice.id, ChoiceWidget::Toggle(check));
+            }
+            let labels: Vec<&str> = choice.variants.iter().map(|v| v.label.as_str()).collect();
+            let list = DropDown::new(Some(StringList::new(&labels)), None::<gtk4::Expression>);
+            let selected = choice
+                .variants
+                .iter()
+                .position(|v| v.id == choice.default)
+                .unwrap_or(0);
+            list.set_selected(selected as u32);
+            let row = GtkBox::new(Orientation::Horizontal, 10);
+            let label = Label::new(Some(&choice.label));
+            label.add_css_class("finder-save-label");
+            row.append(&label);
+            row.append(&list);
+            into.append(&row);
+            let ids = choice.variants.into_iter().map(|v| v.id).collect();
+            (choice.id, ChoiceWidget::Pick(list, ids))
+        })
+        .collect()
 }
 
 impl FileChooserUi {
@@ -281,27 +1045,21 @@ impl FileChooserUi {
         context: MainContext,
         close_on_close: OneshotReceiver<()>,
     ) {
-        let accept_fallback = if self.save {
-            t!("save_action").to_string()
-        } else {
-            t!("open_action").to_string()
-        };
-        let accept_label = self
-            .accept_label
-            .clone()
-            .unwrap_or(accept_fallback);
-        let cancel_label = t!("cancel_action").to_string();
-
-        let title = if self.title.is_empty() {
+        let accept_label = self.accept_label.take().unwrap_or_else(|| {
             if self.save {
-                "Save File".to_owned()
-            } else if self.directory {
-                "Select Folder".to_owned()
+                t!("save_action").to_string()
             } else {
-                "Open File".to_owned()
+                t!("open_action").to_string()
             }
-        } else {
+        });
+        let title = if !self.title.is_empty() {
             self.title.clone()
+        } else if self.save {
+            "Zapisz plik".to_owned()
+        } else if self.directory {
+            "Wybierz folder".to_owned()
+        } else {
+            "Otwórz plik".to_owned()
         };
 
         let initial_dir = self
@@ -312,946 +1070,535 @@ impl FileChooserUi {
             .or_else(|| {
                 self.current_filename
                     .as_deref()
-                    .and_then(|f| PathBuf::from(f).parent().map(PathBuf::from))
+                    .and_then(|f| Path::new(f).parent().map(PathBuf::from))
                     .filter(|p| p.is_dir())
             })
+            .or_else(|| state::last_dir(&self.app_id))
             .unwrap_or_else(glib::home_dir);
-
-        let initial_name = self.current_name.clone().or_else(|| {
+        let initial_name = self.current_name.take().or_else(|| {
             self.current_filename
                 .as_deref()
-                .and_then(|f| std::path::Path::new(f).file_name().and_then(|n| n.to_str()))
+                .and_then(|f| Path::new(f).file_name().and_then(|n| n.to_str()))
                 .map(str::to_owned)
         });
 
-        let taken_filters = self.filters.take();
-        let (offered, preselected_idx) =
-            effective_filters(taken_filters.as_deref(), self.current_filter.as_ref());
+        let taken = self.filters.take();
+        let (offered, preselected) =
+            effective_filters(taken.as_deref(), self.current_filter.as_ref());
         let offered: Vec<Filter> = match offered {
             Cow::Owned(list) => list,
-            Cow::Borrowed(_) => taken_filters.unwrap_or_default(),
+            Cow::Borrowed(_) => taken.unwrap_or_default(),
         };
-        let gtk_filters: Vec<FileFilter> = offered.iter().map(map_filter).collect();
+        let preselected = preselected.or((!offered.is_empty()).then_some(0));
 
-        // Czyste okno Calcite (1:1 z calcite::Shell / Quartz, bez adw::HeaderBar)
+        let saved = ViewState::load();
+        let is_light = crate::gui::theme::is_light_theme();
+
         let window = gtk4::Window::new();
         window.set_title(Some(&title));
-        window.set_default_size(880, 560);
+        window.set_default_size(900, 580);
         window.set_modal(self.modal);
         window.add_css_class("cl-window");
         window.add_css_class("crystal-portal-dialog");
-        window.add_css_class("macos-finder-window");
         window.set_titlebar(Some(&GtkBox::builder().visible(false).build()));
 
-        // State
-        let current_dir = Rc::new(RefCell::new(initial_dir.clone()));
-        let history_back: Rc<RefCell<Vec<PathBuf>>> = Rc::new(RefCell::new(Vec::new()));
-        let history_fwd: Rc<RefCell<Vec<PathBuf>>> = Rc::new(RefCell::new(Vec::new()));
-        let show_hidden = Rc::new(Cell::new(false));
-        let search_query = Rc::new(RefCell::new(String::new()));
-        let active_filter_idx = Rc::new(Cell::new(preselected_idx));
-        let read_only = Rc::new(Cell::new(false));
-        let finished = Rc::new(Cell::new(false));
-
-        let (done_tx, mut done_rx) = mpsc::channel::<()>(1);
-
-        // DirectoryList (async GIO)
-        let dir_list = DirectoryList::new(
-            Some(
-                "standard::name,standard::display-name,standard::type,standard::size,\
-                 standard::icon,standard::is-hidden,standard::content-type,standard::file,\
-                 time::modified",
-            ),
-            Some(&gio::File::for_path(&initial_dir)),
-        );
-        dir_list.set_monitored(true);
-
-        // Filter model
-        let gtk_filters_rc = Rc::new(gtk_filters);
-        let directory_only = self.directory;
-        let custom_filter = CustomFilter::new({
-            let show_hidden = show_hidden.clone();
-            let search_query = search_query.clone();
-            let active_filter_idx = active_filter_idx.clone();
-            let gtk_filters_rc = gtk_filters_rc.clone();
+        // --- Model listy ---
+        let criteria = Rc::new(Criteria {
+            hidden: Cell::new(saved.hidden),
+            query: RefCell::default(),
+            filter: Cell::new(preselected),
+            filters: offered.iter().map(map_filter).collect(),
+            directories_only: self.directory,
+        });
+        let order = Rc::new(Order {
+            view: Cell::new(saved),
+            keep: Cell::new(false),
+        });
+        let filter = CustomFilter::new({
+            let criteria = criteria.clone();
             move |obj| {
-                let Some(info) = obj.downcast_ref::<gio::FileInfo>() else {
-                    return false;
+                obj.downcast_ref::<gio::FileInfo>()
+                    .is_some_and(|info| criteria.matches(info))
+            }
+        });
+        let sorter = CustomSorter::new({
+            let order = order.clone();
+            move |a, b| {
+                let (Some(a), Some(b)) = (
+                    a.downcast_ref::<gio::FileInfo>(),
+                    b.downcast_ref::<gio::FileInfo>(),
+                ) else {
+                    return gtk4::Ordering::Equal;
                 };
-                if !show_hidden.get() && is_hidden_info(info) {
-                    return false;
+                if order.keep.get() {
+                    return gtk4::Ordering::Equal;
                 }
-                if directory_only && !info_is_dir(info) {
-                    return false;
-                }
-                let q = search_query.borrow();
-                if !q.is_empty() {
-                    let name = info.display_name().to_lowercase();
-                    if !name.contains(&q.to_lowercase()) {
-                        return false;
-                    }
-                }
-                if let Some(idx) = active_filter_idx.get()
-                    && let Some(gf) = gtk_filters_rc.get(idx)
-                {
-                    return matches_file_filter(info, gf);
-                }
-                true
+                let view = order.view.get();
+                view::compare(a, b, view.sort, view.ascending).into()
             }
         });
-        let filter_model = FilterListModel::new(Some(dir_list.clone()), Some(custom_filter.clone()));
-
-        // Sorter: folders first, then case-insensitive alphabetical
-        let sorter = CustomSorter::new(|a, b| {
-            let (Some(fa), Some(fb)) = (
-                a.downcast_ref::<gio::FileInfo>(),
-                b.downcast_ref::<gio::FileInfo>(),
-            ) else {
-                return Ordering::Equal;
-            };
-            let da = info_is_dir(fa);
-            let db = info_is_dir(fb);
-            if da != db {
-                return if da { Ordering::Smaller } else { Ordering::Larger };
-            }
-            let na = fa.display_name().to_lowercase();
-            let nb = fb.display_name().to_lowercase();
-            match na.cmp(&nb) {
-                CmpOrdering::Less => Ordering::Smaller,
-                CmpOrdering::Greater => Ordering::Larger,
-                CmpOrdering::Equal => Ordering::Equal,
-            }
-        });
-        let sort_model = SortListModel::new(Some(filter_model), Some(sorter.clone()));
-
+        let dir_list = DirectoryList::new(Some(ATTRIBUTES), gio::File::NONE);
+        dir_list.set_monitored(true);
+        let recent = gio::ListStore::new::<gio::FileInfo>();
+        let filter_model = FilterListModel::new(None::<gio::ListModel>, Some(filter.clone()));
+        let model = SortListModel::new(Some(filter_model.clone()), Some(sorter.clone()));
         let selection: SelectionModel = if self.multiple && !self.save {
-            MultiSelection::new(Some(sort_model.clone())).upcast()
+            MultiSelection::new(Some(model.clone())).upcast()
         } else {
-            SingleSelection::new(Some(sort_model.clone())).upcast()
-        };
-        if let Some(single) = selection.downcast_ref::<SingleSelection>() {
+            let single = SingleSelection::new(None::<gio::ListModel>);
             single.set_autoselect(false);
             single.set_can_unselect(true);
-        }
+            single.set_model(Some(&model));
+            single.upcast()
+        };
 
-        // --- Lewy unoszący się panel boczny (1:1 z calcite::Shell / Quartz) ---
-        let is_light = crate::gui::theme::is_light_theme();
-        let places = collect_sidebar_places();
-        let sidebar_list = ListBox::new();
-        sidebar_list.add_css_class("navigation-sidebar");
-        sidebar_list.set_selection_mode(gtk4::SelectionMode::Single);
+        // --- Pasek narzędzi ---
+        let nav_back = icon_button(ToolbarIcon::Back, is_light, "Wstecz (Alt+←)");
+        let nav_forward = icon_button(ToolbarIcon::Forward, is_light, "Dalej (Alt+→)");
+        let nav_up = icon_button(ToolbarIcon::Up, is_light, "Folder wyżej (Alt+↑)");
 
-        for place in &places {
-            let row_box = GtkBox::new(Orientation::Horizontal, 10);
-            row_box.set_valign(Align::Center);
-            let tile = crate::gui::icons::tile(place.glyph, place.color, 24);
-            let label = Label::new(Some(&place.label));
-            label.set_xalign(0.0);
-            label.set_ellipsize(gtk4::pango::EllipsizeMode::End);
-            row_box.append(&tile);
-            row_box.append(&label);
-
-            let row = ListBoxRow::new();
-            row.set_child(Some(&row_box));
-            sidebar_list.append(&row);
-        }
-
-        let sidebar_scroll = ScrolledWindow::new();
-        sidebar_scroll.set_child(Some(&sidebar_list));
-        sidebar_scroll.set_vexpand(true);
-        sidebar_scroll.set_policy(PolicyType::Never, PolicyType::Automatic);
-
-        let side_lights_bar = GtkBox::new(Orientation::Horizontal, 6);
-        side_lights_bar.set_height_request(28);
-        side_lights_bar.set_margin_bottom(10);
-        side_lights_bar.append(&crate::gui::dialog::traffic_lights(&window));
-        let side_spacer = GtkBox::new(Orientation::Horizontal, 0);
-        side_spacer.set_hexpand(true);
-        side_lights_bar.append(&side_spacer);
-        let side_handle = gtk4::WindowHandle::new();
-        side_handle.set_child(Some(&side_lights_bar));
-
-        let side_frame = GtkBox::builder()
-            .orientation(Orientation::Vertical)
-            .spacing(2)
-            .width_request(212)
-            .margin_top(8)
-            .margin_bottom(8)
-            .margin_start(8)
-            .css_classes(["cl-sidebar"])
-            .build();
-        side_frame.append(&side_handle);
-        side_frame.append(&sidebar_scroll);
-
-        // --- Górny pasek narzędzi nad treścią (przezroczyste .cl-icon z równymi SVG) ---
-        let back_btn = Button::new();
-        back_btn.add_css_class("cl-icon");
-        back_btn.set_child(Some(&crate::gui::icons::toolbar_icon(
-            crate::gui::icons::ToolbarIcon::Back,
-            is_light,
-            16,
-        )));
-        back_btn.set_tooltip_text(Some("Wstecz"));
-        back_btn.set_sensitive(false);
-
-        let fwd_btn = Button::new();
-        fwd_btn.add_css_class("cl-icon");
-        fwd_btn.set_child(Some(&crate::gui::icons::toolbar_icon(
-            crate::gui::icons::ToolbarIcon::Forward,
-            is_light,
-            16,
-        )));
-        fwd_btn.set_tooltip_text(Some("Dalej"));
-        fwd_btn.set_sensitive(false);
-
-        let nav_box = GtkBox::new(Orientation::Horizontal, 2);
-        nav_box.append(&back_btn);
-        nav_box.append(&fwd_btn);
-
-        let up_btn = Button::new();
-        up_btn.add_css_class("cl-icon");
-        up_btn.set_child(Some(&crate::gui::icons::toolbar_icon(
-            crate::gui::icons::ToolbarIcon::Up,
-            is_light,
-            16,
-        )));
-        up_btn.set_tooltip_text(Some("Folder nadrzędny (Alt+↑)"));
-
-        // Klikalna ścieżka Calcite: okruszki na co dzień, edycja ręczna po kliknięciu lub Ctrl+L.
+        let crumbs = GtkBox::new(Orientation::Horizontal, 2);
+        crumbs.set_hexpand(true);
+        let edit_button = Button::new();
+        edit_button.add_css_class("fc-crumb");
+        edit_button.set_child(Some(&toolbar_icon(ToolbarIcon::Edit, is_light, 13)));
+        edit_button.set_tooltip_text(Some("Wpisz ścieżkę (Ctrl+L)"));
+        let crumb_bar = GtkBox::new(Orientation::Horizontal, 2);
+        crumb_bar.add_css_class("fc-crumbs");
+        crumb_bar.append(&crumbs);
+        crumb_bar.append(&edit_button);
+        let path_entry = Entry::new();
+        path_entry.set_placeholder_text(Some("Ścieżka folderu…"));
+        path_entry.add_css_class("finder-path-entry");
         let path_stack = gtk4::Stack::new();
         path_stack.set_hexpand(true);
-        path_stack.set_transition_type(gtk4::StackTransitionType::Crossfade);
-        path_stack.set_transition_duration(120);
-
-        fn format_crumbs(path: &std::path::Path) -> String {
-            let home = glib::home_dir();
-            if let Ok(rel) = path.strip_prefix(&home) {
-                if rel.as_os_str().is_empty() {
-                    "Domowy".to_owned()
-                } else {
-                    rel.components()
-                        .map(|c| c.as_os_str().to_string_lossy().into_owned())
-                        .collect::<Vec<_>>()
-                        .join("  ›  ")
-                }
-            } else {
-                let parts: Vec<String> = path
-                    .components()
-                    .filter_map(|c| match c {
-                        std::path::Component::RootDir => None,
-                        other => Some(other.as_os_str().to_string_lossy().into_owned()),
-                    })
-                    .collect();
-                if parts.is_empty() {
-                    "/".to_owned()
-                } else {
-                    parts.join("  ›  ")
-                }
-            }
-        }
-
-        let path_btn = Button::new();
-        path_btn.add_css_class("cl-path-btn");
-        path_btn.set_hexpand(true);
-        path_btn.set_tooltip_text(Some("Kliknij lub naciśnij Ctrl+L, aby ręcznie edytować ścieżkę"));
-        let path_btn_box = GtkBox::new(Orientation::Horizontal, 8);
-        let path_btn_icon = crate::gui::icons::folder_icon(16);
-        let path_btn_label = Label::new(Some(&format_crumbs(&initial_dir)));
-        path_btn_label.set_xalign(0.0);
-        path_btn_label.set_hexpand(true);
-        path_btn_label.set_ellipsize(gtk4::pango::EllipsizeMode::Start);
-        let path_edit_icon = crate::gui::icons::toolbar_icon(
-            crate::gui::icons::ToolbarIcon::Edit,
-            is_light,
-            14,
-        );
-        path_edit_icon.set_opacity(0.55);
-        path_btn_box.append(&path_btn_icon);
-        path_btn_box.append(&path_btn_label);
-        path_btn_box.append(&path_edit_icon);
-        path_btn.set_child(Some(&path_btn_box));
-
-        let path_entry = Entry::new();
-        path_entry.set_hexpand(true);
-        path_entry.set_text(&initial_dir.display().to_string());
-        path_entry.set_placeholder_text(Some("Ścieżka folderu… (Enter zatwierdza, Esc cofa)"));
-        path_entry.set_tooltip_text(Some("Enter nawiguje • Esc wraca do okruszków"));
-        path_entry.add_css_class("cl-field");
-        path_entry.add_css_class("finder-path-entry");
-
-        path_stack.add_named(&path_btn, Some("crumbs"));
+        path_stack.set_hhomogeneous(false);
+        path_stack.add_named(&crumb_bar, Some("crumbs"));
         path_stack.add_named(&path_entry, Some("edit"));
-        path_stack.set_visible_child_name("crumbs");
 
-        {
-            let stack = path_stack.clone();
-            let entry = path_entry.clone();
-            let cur = current_dir.clone();
-            path_btn.connect_clicked(move |_| {
-                entry.set_text(&cur.borrow().display().to_string());
-                stack.set_visible_child_name("edit");
-                entry.grab_focus();
-                entry.select_region(0, -1);
-            });
-        }
-
-        let search_toggle = ToggleButton::new();
-        search_toggle.add_css_class("cl-icon");
-        search_toggle.set_child(Some(&crate::gui::icons::toolbar_icon(
-            crate::gui::icons::ToolbarIcon::Search,
+        let search_button = icon_toggle(ToolbarIcon::Search, is_light, "Szukaj (Ctrl+F)", false);
+        let list_button = icon_toggle(ToolbarIcon::List, is_light, "Lista (Ctrl+1)", !saved.grid);
+        let grid_button = icon_toggle(ToolbarIcon::Grid, is_light, "Siatka (Ctrl+2)", saved.grid);
+        grid_button.set_group(Some(&list_button));
+        let hidden_button = icon_toggle(
+            ToolbarIcon::Eye,
             is_light,
-            16,
-        )));
-        search_toggle.set_tooltip_text(Some("Szukaj (Ctrl+F)"));
-
-        let hidden_toggle = ToggleButton::new();
-        hidden_toggle.add_css_class("cl-icon");
-        hidden_toggle.set_child(Some(&crate::gui::icons::toolbar_icon(
-            crate::gui::icons::ToolbarIcon::Eye,
+            "Ukryte pliki (Ctrl+H)",
+            saved.hidden,
+        );
+        let preview_button = icon_toggle(
+            ToolbarIcon::Info,
             is_light,
-            16,
-        )));
-        hidden_toggle.set_tooltip_text(Some("Pokaż ukryte pliki (Ctrl+H)"));
-
-        let new_folder_btn = Button::new();
-        new_folder_btn.add_css_class("cl-icon");
-        new_folder_btn.set_child(Some(&crate::gui::icons::toolbar_icon(
-            crate::gui::icons::ToolbarIcon::FolderNew,
+            "Podgląd (Ctrl+I)",
+            saved.preview,
+        );
+        let new_folder = icon_button(
+            ToolbarIcon::FolderNew,
             is_light,
-            16,
-        )));
-        new_folder_btn.set_tooltip_text(Some("Nowy folder"));
+            "Nowy folder (Ctrl+Shift+N)",
+        );
 
-        let toolbar_box = GtkBox::new(Orientation::Horizontal, 6);
-        toolbar_box.add_css_class("cl-toolbar");
-        toolbar_box.set_margin_top(2);
-        toolbar_box.set_margin_bottom(8);
-        toolbar_box.set_margin_start(14);
-        toolbar_box.set_margin_end(16);
-        toolbar_box.append(&nav_box);
-        toolbar_box.append(&up_btn);
-        toolbar_box.append(&path_stack);
-        toolbar_box.append(&search_toggle);
-        toolbar_box.append(&hidden_toggle);
-        toolbar_box.append(&new_folder_btn);
+        let toolbar = GtkBox::new(Orientation::Horizontal, 2);
+        toolbar.add_css_class("cl-toolbar");
+        toolbar.set_margin_bottom(8);
+        toolbar.append(&nav_back);
+        toolbar.append(&nav_forward);
+        toolbar.append(&nav_up);
+        path_stack.set_margin_start(4);
+        path_stack.set_margin_end(4);
+        toolbar.append(&path_stack);
+        toolbar.append(&search_button);
+        toolbar.append(&list_button);
+        toolbar.append(&grid_button);
+        toolbar.append(&hidden_button);
+        toolbar.append(&preview_button);
+        toolbar.append(&new_folder);
         let toolbar_handle = gtk4::WindowHandle::new();
-        toolbar_handle.set_child(Some(&toolbar_box));
+        toolbar_handle.set_child(Some(&toolbar));
 
-        // Search bar
         let search_entry = SearchEntry::new();
-        search_entry.set_placeholder_text(Some("Szukaj plików…"));
+        search_entry.set_placeholder_text(Some("Szukaj w tym miejscu…"));
         search_entry.set_hexpand(true);
         let search_bar = SearchBar::new();
         search_bar.set_child(Some(&search_entry));
         search_bar.connect_entry(&search_entry);
-        search_toggle
+        search_button
             .bind_property("active", &search_bar, "search-mode-enabled")
             .bidirectional()
             .build();
 
-        // File ListView
-        let factory = SignalListItemFactory::new();
-        factory.connect_setup(|_, obj| {
-            let item = obj.downcast_ref::<ListItem>().unwrap();
-            let row = GtkBox::new(Orientation::Horizontal, 10);
-            row.add_css_class("finder-file-row");
-            row.set_margin_top(2);
-            row.set_margin_bottom(2);
+        let columns = vec![
+            (SortKey::Name, "Nazwa", column_button("Nazwa", None)),
+            (SortKey::Size, "Rozmiar", column_button("Rozmiar", Some(72))),
+            (
+                SortKey::Modified,
+                "Zmieniono",
+                column_button("Zmieniono", Some(112)),
+            ),
+        ];
+        let column_bar = GtkBox::new(Orientation::Horizontal, 10);
+        column_bar.add_css_class("fc-columns");
+        for (_, _, button) in &columns {
+            column_bar.append(button);
+        }
 
-            let icon = Image::new();
-            icon.set_pixel_size(22);
-            let name = Label::new(None);
-            name.set_xalign(0.0);
-            name.set_hexpand(true);
-            name.set_ellipsize(gtk4::pango::EllipsizeMode::End);
-            name.add_css_class("finder-file-name");
-
-            let size = Label::new(None);
-            size.set_xalign(1.0);
-            size.set_width_chars(9);
-            size.add_css_class("finder-file-meta");
-
-            let mtime = Label::new(None);
-            mtime.set_xalign(1.0);
-            mtime.set_width_chars(12);
-            mtime.add_css_class("finder-file-meta");
-
-            row.append(&icon);
-            row.append(&name);
-            row.append(&size);
-            row.append(&mtime);
-            item.set_child(Some(&row));
-        });
-        factory.connect_bind(|_, obj| {
-            let item = obj.downcast_ref::<ListItem>().unwrap();
-            let Some(info) = item.item().and_then(|i| i.downcast::<gio::FileInfo>().ok()) else {
-                return;
-            };
-            let Some(row) = item.child().and_then(|c| c.downcast::<GtkBox>().ok()) else {
-                return;
-            };
-            let icon = row.first_child().and_then(|w| w.downcast::<Image>().ok());
-            let name = icon
-                .as_ref()
-                .and_then(|w| w.next_sibling())
-                .and_then(|w| w.downcast::<Label>().ok());
-            let size = name
-                .as_ref()
-                .and_then(|w| w.next_sibling())
-                .and_then(|w| w.downcast::<Label>().ok());
-            let mtime = size
-                .as_ref()
-                .and_then(|w| w.next_sibling())
-                .and_then(|w| w.downcast::<Label>().ok());
-
-            if let Some(icon) = icon {
-                let rendered = if info_is_dir(&info) {
-                    crate::gui::icons::folder_icon(22)
-                } else {
-                    crate::gui::icons::file_icon(info.content_type().as_deref(), 22)
-                };
-                icon.set_paintable(rendered.paintable().as_ref());
-            }
-            if let Some(name) = name {
-                name.set_text(&info.display_name());
-            }
-            if let Some(size) = size {
-                size.set_text(&format_size(info.size(), info_is_dir(&info)));
-            }
-            if let Some(mtime) = mtime {
-                mtime.set_text(&format_mtime(&info));
-            }
-        });
-
-        let list_view = ListView::new(Some(selection.clone()), Some(factory));
-        list_view.add_css_class("finder-file-list");
-        list_view.set_single_click_activate(false);
-
-        let list_scroll = ScrolledWindow::new();
-        list_scroll.set_child(Some(&list_view));
-        list_scroll.set_vexpand(true);
-        list_scroll.set_hexpand(true);
-
-        let content_box = GtkBox::new(Orientation::Vertical, 0);
-        content_box.set_vexpand(true);
-        content_box.append(&search_bar);
-        content_box.append(&list_scroll);
-
-        // --- Stopka Calcite (.cl-footer) ---
-        let bottom_bar = GtkBox::new(Orientation::Vertical, 10);
-        bottom_bar.add_css_class("cl-footer");
-
-        let filename_entry: Option<Entry> = if self.save {
-            let save_row = GtkBox::new(Orientation::Horizontal, 12);
-            let save_lbl = Label::new(Some("Nazwa pliku"));
-            save_lbl.add_css_class("finder-save-label");
+        // --- Stopka ---
+        let footer = GtkBox::new(Orientation::Vertical, 10);
+        footer.add_css_class("cl-footer");
+        let filename = self.save.then(|| {
+            let row = GtkBox::new(Orientation::Horizontal, 12);
+            let label = Label::new(Some("Nazwa pliku"));
+            label.add_css_class("finder-save-label");
             let entry = Entry::new();
-            entry.add_css_class("cl-field");
             entry.set_hexpand(true);
             entry.set_placeholder_text(Some("bez-nazwy"));
             if let Some(name) = &initial_name {
                 entry.set_text(name);
             }
-            save_row.append(&save_lbl);
-            save_row.append(&entry);
-            bottom_bar.append(&save_row);
-            Some(entry)
-        } else {
-            None
-        };
+            row.append(&label);
+            row.append(&entry);
+            footer.append(&row);
+            entry
+        });
+        let choice_box = GtkBox::new(Orientation::Horizontal, 18);
+        let choices = build_choices(self.choices.take().unwrap_or_default(), &choice_box);
+        if !choices.is_empty() {
+            footer.append(&choice_box);
+        }
 
-        let actions_row = GtkBox::new(Orientation::Horizontal, 10);
-        actions_row.set_hexpand(true);
-
-        if !gtk_filters_rc.is_empty() {
-            let filter_names: Vec<&str> = offered.iter().map(|f| f.name.as_str()).collect();
-            let str_list = StringList::new(&filter_names);
-            let dropdown = DropDown::new(Some(str_list), None::<gtk4::Expression>);
-            dropdown.set_selected(preselected_idx.unwrap_or(0) as u32);
-            let cf = custom_filter.clone();
-            let afi = active_filter_idx.clone();
-            dropdown.connect_selected_notify(move |dd| {
-                afi.set(Some(dd.selected() as usize));
-                cf.changed(FilterChange::Different);
+        let actions = GtkBox::new(Orientation::Horizontal, 10);
+        if !offered.is_empty() {
+            let names: Vec<&str> = offered.iter().map(|f| f.name.as_str()).collect();
+            let dropdown = DropDown::new(Some(StringList::new(&names)), None::<gtk4::Expression>);
+            dropdown.set_selected(preselected.unwrap_or(0) as u32);
+            let criteria = criteria.clone();
+            let filter = filter.clone();
+            dropdown.connect_selected_notify(move |d| {
+                criteria.filter.set(Some(d.selected() as usize));
+                filter.changed(FilterChange::Different);
             });
-            actions_row.append(&dropdown);
+            actions.append(&dropdown);
         }
-
+        let read_only = CheckButton::with_label(&t!("open_files_read_only"));
+        read_only.add_css_class("finder-ro-check");
         if !self.save && !self.directory {
-            let ro_check = CheckButton::with_label(&t!("open_files_read_only"));
-            ro_check.add_css_class("finder-ro-check");
-            let ro = read_only.clone();
-            ro_check.connect_toggled(move |cb| ro.set(cb.is_active()));
-            actions_row.append(&ro_check);
+            actions.append(&read_only);
         }
-
         let spacer = GtkBox::new(Orientation::Horizontal, 0);
         spacer.set_hexpand(true);
-        actions_row.append(&spacer);
+        actions.append(&spacer);
+        let cancel = Button::with_label(&t!("cancel_action"));
+        cancel.add_css_class("cl-btn");
+        cancel.set_valign(Align::Center);
+        let accept = Button::with_mnemonic(&accept_label);
+        accept.add_css_class("cl-btn");
+        accept.add_css_class("primary");
+        accept.set_valign(Align::Center);
+        actions.append(&cancel);
+        actions.append(&accept);
+        footer.append(&actions);
 
-        let cancel_btn = Button::with_label(&cancel_label);
-        cancel_btn.add_css_class("cl-btn");
-        cancel_btn.set_valign(Align::Center);
+        // --- Treść ---
+        let thumbnails = Thumbnails::new(&context);
+        let preview = Preview::new(&thumbnails);
+        let preview_revealer = Revealer::new();
+        preview_revealer.set_transition_type(gtk4::RevealerTransitionType::SlideLeft);
+        preview_revealer.set_child(Some(&preview.widget));
 
-        let accept_btn = Button::with_label(&accept_label);
-        accept_btn.add_css_class("cl-btn");
-        accept_btn.add_css_class("primary");
-        accept_btn.set_valign(Align::Center);
-
-        actions_row.append(&cancel_btn);
-        actions_row.append(&accept_btn);
-        bottom_bar.append(&actions_row);
-
-        let main_col = GtkBox::new(Orientation::Vertical, 0);
-        main_col.set_hexpand(true);
-        main_col.set_vexpand(true);
-        main_col.append(&toolbar_handle);
-        main_col.append(&content_box);
-        main_col.append(&bottom_bar);
-
-        let root_shell = GtkBox::new(Orientation::Horizontal, 0);
-        root_shell.append(&side_frame);
-        root_shell.append(&main_col);
-
-        window.set_child(Some(&root_shell));
-
-        // --- Navigation helper ---
-        let navigate_to: Rc<dyn Fn(PathBuf, bool)> = Rc::new({
-            let dir_list = dir_list.clone();
-            let current_dir = current_dir.clone();
-            let history_back = history_back.clone();
-            let history_fwd = history_fwd.clone();
-            let back_btn = back_btn.clone();
-            let fwd_btn = fwd_btn.clone();
-            let up_btn = up_btn.clone();
-            let path_entry = path_entry.clone();
-            let path_btn_label = path_btn_label.clone();
-            let path_stack = path_stack.clone();
-            let search_entry = search_entry.clone();
-            move |new_path: PathBuf, record_history: bool| {
-                if !new_path.is_dir() {
-                    return;
+        // Fabryki powstają przed `Browser`, więc menu dostaje go dopiero po utworzeniu.
+        let slot: Rc<RefCell<Weak<Browser>>> = Rc::default();
+        let on_context: view::ContextClick = {
+            let slot = slot.clone();
+            Rc::new(move |widget, position, x, y| {
+                let browser = slot.borrow().upgrade();
+                if let Some(browser) = browser {
+                    browser.file_menu(widget, position, x, y);
                 }
-                let prev = current_dir.borrow().clone();
-                if prev == new_path {
-                    return;
-                }
-                if record_history {
-                    history_back.borrow_mut().push(prev);
-                    history_fwd.borrow_mut().clear();
-                }
-                *current_dir.borrow_mut() = new_path.clone();
-                dir_list.set_file(Some(&gio::File::for_path(&new_path)));
-                let _ = new_path.file_name();
-                path_entry.set_text(&new_path.display().to_string());
-                path_btn_label.set_text(&format_crumbs(&new_path));
-                path_stack.set_visible_child_name("crumbs");
-                back_btn.set_sensitive(!history_back.borrow().is_empty());
-                fwd_btn.set_sensitive(!history_fwd.borrow().is_empty());
-                up_btn.set_sensitive(new_path.parent().is_some());
-                if !search_entry.text().is_empty() {
-                    search_entry.set_text("");
-                }
-            }
+            })
+        };
+        let list_view = ListView::new(
+            Some(selection.clone()),
+            Some(view::list_factory(&thumbnails, on_context.clone())),
+        );
+        list_view.add_css_class("finder-file-list");
+        let grid_view = GridView::new(
+            Some(selection.clone()),
+            Some(view::grid_factory(&thumbnails, on_context)),
+        );
+        grid_view.add_css_class("fc-grid");
+        grid_view.set_max_columns(12);
+
+        let views = gtk4::Stack::new();
+        views.set_vexpand(true);
+        views.set_hexpand(true);
+        for (name, child) in [
+            ("list", list_view.upcast_ref::<gtk4::Widget>()),
+            ("grid", grid_view.upcast_ref()),
+        ] {
+            let scroll = ScrolledWindow::new();
+            scroll.set_child(Some(child));
+            scroll.set_policy(gtk4::PolicyType::Never, gtk4::PolicyType::Automatic);
+            views.add_named(&scroll, Some(name));
+        }
+        let empty = Label::new(None);
+        empty.add_css_class("fc-empty");
+        empty.set_justify(gtk4::Justification::Center);
+        empty.set_wrap(true);
+        empty.set_can_target(false);
+        let overlay = Overlay::new();
+        overlay.set_child(Some(&views));
+        overlay.add_overlay(&empty);
+
+        let status = Label::new(None);
+        status.set_xalign(0.0);
+        status.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+        status.add_css_class("fc-status");
+
+        let content = GtkBox::new(Orientation::Vertical, 0);
+        content.set_hexpand(true);
+        content.append(&search_bar);
+        content.append(&column_bar);
+        content.append(&overlay);
+        content.append(&status);
+
+        let middle = GtkBox::new(Orientation::Horizontal, 0);
+        middle.set_vexpand(true);
+        middle.append(&content);
+        middle.append(&preview_revealer);
+
+        let main_column = GtkBox::new(Orientation::Vertical, 0);
+        main_column.set_hexpand(true);
+        main_column.append(&toolbar_handle);
+        main_column.append(&middle);
+        main_column.append(&footer);
+
+        let (done_tx, mut done_rx) = mpsc::channel::<()>(1);
+        let browser = Rc::new(Browser {
+            window: window.clone(),
+            location: RefCell::new(Location::Dir(initial_dir.clone())),
+            back: RefCell::default(),
+            forward: RefCell::default(),
+            dir_list,
+            recent,
+            criteria,
+            order,
+            filter,
+            filter_model,
+            sorter,
+            model,
+            selection,
+            sidebar: RefCell::new(None),
+            nav_back,
+            nav_forward,
+            nav_up,
+            path_stack,
+            crumbs,
+            path_entry,
+            new_folder,
+            search_bar,
+            search_entry,
+            columns,
+            views,
+            list_view,
+            grid_view,
+            content,
+            empty,
+            status,
+            preview,
+            preview_revealer,
+            view_buttons: (list_button, grid_button),
+            hidden_button,
+            preview_button,
+            filename,
+            choices,
+            accept,
+            read_only,
+            offered,
+            save: self.save,
+            directory: self.directory,
+            app_id: self.app_id.clone(),
+            send,
+            done: done_tx,
+            finished: Cell::new(false),
         });
+        *slot.borrow_mut() = Rc::downgrade(&browser);
 
-        // Klikalne pole ścieżki: Enter nawiguje bezpośrednio (obsługuje `~`, kopiowanie i wklejanie).
-        {
-            let nav = navigate_to.clone();
-            let current_dir = current_dir.clone();
-            let stack = path_stack.clone();
-            path_entry.connect_activate(move |entry| {
-                let raw = entry.text().trim().to_owned();
-                if raw.is_empty() {
-                    stack.set_visible_child_name("crumbs");
-                    return;
-                }
-                let expanded = if raw == "~" {
-                    glib::home_dir()
-                } else if let Some(rest) = raw.strip_prefix("~/") {
-                    glib::home_dir().join(rest)
-                } else {
-                    PathBuf::from(&raw)
-                };
-                if expanded.is_dir() {
-                    nav(expanded, true);
-                } else {
-                    entry.set_text(&current_dir.borrow().display().to_string());
-                    stack.set_visible_child_name("crumbs");
-                }
-            });
-        }
-
-        // Sidebar selection
-        {
-            let places = places.clone();
-            let nav = navigate_to.clone();
-            sidebar_list.connect_row_activated(move |_, row| {
-                if let Some(place) = places.get(row.index() as usize) {
-                    nav(place.path.clone(), true);
-                }
-            });
-        }
-
-        // Back / Forward / Up
-        {
-            let history_back = history_back.clone();
-            let history_fwd = history_fwd.clone();
-            let current_dir = current_dir.clone();
-            let nav = navigate_to.clone();
-            back_btn.connect_clicked(move |_| {
-                if let Some(prev) = history_back.borrow_mut().pop() {
-                    history_fwd
-                        .borrow_mut()
-                        .push(current_dir.borrow().clone());
-                    nav(prev, false);
-                }
-            });
-        }
-        {
-            let history_back = history_back.clone();
-            let history_fwd = history_fwd.clone();
-            let current_dir = current_dir.clone();
-            let nav = navigate_to.clone();
-            fwd_btn.connect_clicked(move |_| {
-                if let Some(next) = history_fwd.borrow_mut().pop() {
-                    history_back
-                        .borrow_mut()
-                        .push(current_dir.borrow().clone());
-                    nav(next, false);
-                }
-            });
-        }
-        {
-            let current_dir = current_dir.clone();
-            let nav = navigate_to.clone();
-            up_btn.connect_clicked(move |_| {
-                if let Some(parent) = current_dir.borrow().parent().map(PathBuf::from) {
-                    nav(parent, true);
-                }
-            });
-        }
-
-        // Hidden files & Search
-        {
-            let sh = show_hidden.clone();
-            let cf = custom_filter.clone();
-            hidden_toggle.connect_toggled(move |tb| {
-                sh.set(tb.is_active());
-                cf.changed(FilterChange::Different);
-            });
-        }
-        {
-            let sq = search_query.clone();
-            let cf = custom_filter.clone();
-            search_entry.connect_search_changed(move |se| {
-                *sq.borrow_mut() = se.text().to_string();
-                cf.changed(FilterChange::Different);
-            });
-        }
-
-        // New folder popover
-        {
-            let current_dir = current_dir.clone();
-            let nav = navigate_to.clone();
-            let dir_list = dir_list.clone();
-            let window_ref = window.clone();
-            new_folder_btn.connect_clicked(move |btn| {
-                let pop = Popover::new();
-                pop.set_parent(btn);
-                let box_ = GtkBox::new(Orientation::Vertical, 8);
-                box_.set_margin_top(10);
-                box_.set_margin_bottom(10);
-                box_.set_margin_start(10);
-                box_.set_margin_end(10);
-                let title_lbl = Label::new(Some("New Folder"));
-                title_lbl.set_xalign(0.0);
-                title_lbl.add_css_class("heading");
-                let entry = Entry::new();
-                entry.set_placeholder_text(Some("Folder name"));
-                entry.set_width_chars(24);
-                let create_btn = Button::with_label("Create");
-                create_btn.add_css_class("suggested-action");
-                box_.append(&title_lbl);
-                box_.append(&entry);
-                box_.append(&create_btn);
-                pop.set_child(Some(&box_));
-
-                let do_create = {
-                    let current_dir = current_dir.clone();
-                    let nav = nav.clone();
-                    let dir_list = dir_list.clone();
-                    let pop = pop.clone();
-                    let entry = entry.clone();
-                    let window_ref = window_ref.clone();
-                    move || {
-                        let name = entry.text().trim().to_owned();
-                        pop.popdown();
-                        if name.is_empty() || name.contains('/') {
-                            return;
-                        }
-                        let target = current_dir.borrow().join(&name);
-                        if let Err(err) = fs::create_dir(&target) {
-                            let alert = adw::AlertDialog::new(
-                                Some("Could not create folder"),
-                                Some(&err.to_string()),
-                            );
-                            alert.add_response("ok", "OK");
-                            alert.present(Some(&window_ref));
-                        } else {
-                            dir_list.set_file(Some(&gio::File::for_path(&*current_dir.borrow())));
-                            nav(target, true);
-                        }
+        // --- Panel boczny ---
+        let sidebar = Sidebar::new(
+            &window,
+            Location::Dir(initial_dir),
+            !self.save && !self.directory,
+            {
+                let slot = slot.clone();
+                Rc::new(move |location| {
+                    let browser = slot.borrow().upgrade();
+                    if let Some(browser) = browser {
+                        browser.navigate(location, true);
                     }
-                };
-                let dc1 = do_create.clone();
-                create_btn.connect_clicked(move |_| dc1());
-                entry.connect_activate(move |_| do_create());
-                pop.popup();
-                entry.grab_focus();
-            });
-        }
+                })
+            },
+        );
+        let lights = GtkBox::new(Orientation::Horizontal, 6);
+        lights.set_height_request(28);
+        lights.append(&crate::gui::dialog::traffic_lights(&window));
+        let lights_handle = gtk4::WindowHandle::new();
+        lights_handle.set_child(Some(&lights));
+        let side = GtkBox::builder()
+            .orientation(Orientation::Vertical)
+            .width_request(214)
+            .hexpand(false)
+            .margin_top(8)
+            .margin_bottom(8)
+            .margin_start(8)
+            .css_classes(["cl-sidebar"])
+            .build();
+        side.append(&lights_handle);
+        side.append(&sidebar.widget);
+        *browser.sidebar.borrow_mut() = Some(sidebar);
 
-        // Completion helper
-        let complete = Rc::new({
-            let finished = finished.clone();
-            let send = send.clone();
-            let done_tx = done_tx.clone();
-            let window = window.clone();
-            let selection = selection.clone();
-            let sort_model = sort_model.clone();
-            let current_dir = current_dir.clone();
-            let filename_entry = filename_entry.clone();
-            let read_only = read_only.clone();
-            let active_filter_idx = active_filter_idx.clone();
-            let offered = offered.clone();
-            let configured_choices = self.choices.take();
-            let app_id = self.app_id.clone();
-            let is_save = self.save;
-            let is_dir = self.directory;
-            move |accepted: bool| {
-                if finished.replace(true) {
-                    return;
-                }
-                let res = if !accepted {
-                    Err(UiError::Rejected)
-                } else {
-                    let mut uris: Vec<String> = Vec::new();
-                    if is_save {
-                        let name = filename_entry
-                            .as_ref()
-                            .map(|e| e.text().trim().to_owned())
-                            .unwrap_or_default();
-                        if !name.is_empty() {
-                            let path = current_dir.borrow().join(name);
-                            uris.push(gio::File::for_path(path).uri().into());
-                        }
-                    } else {
-                        let bitset = selection.selection();
-                        for idx in 0..bitset.size() {
-                            let pos = bitset.nth(idx as u32);
-                            if let Some(info) = sort_model
-                                .item(pos)
-                                .and_then(|o| o.downcast::<gio::FileInfo>().ok())
-                                && (is_dir || !info_is_dir(&info))
-                                && let Some(file) = info_file(&info)
-                            {
-                                uris.push(file.uri().into());
-                            }
-                        }
-                        if uris.is_empty() && is_dir {
-                            uris.push(gio::File::for_path(&*current_dir.borrow()).uri().into());
-                        }
-                    }
+        let root = GtkBox::new(Orientation::Horizontal, 0);
+        root.append(&side);
+        root.append(&main_column);
+        window.set_child(Some(&root));
 
-                    if uris.is_empty() {
-                        Err(UiError::Rejected)
-                    } else {
-                        add_recent(&app_id, &uris);
-                        let filter = active_filter_idx
-                            .get()
-                            .and_then(|i| offered.get(i))
-                            .cloned();
-                        let final_choices = configured_choices.as_ref().map(|cfgs| {
-                            cfgs.iter()
-                                .map(|c| FinalChoice {
-                                    id: c.id.clone(),
-                                    variant_id: c.default.clone(),
-                                })
-                                .collect()
-                        });
-                        Ok(FileChooserResult {
-                            uris,
-                            current_filter: filter,
-                            final_choices,
-                            writeable: if is_save || is_dir {
-                                true
-                            } else {
-                                !read_only.get()
-                            },
-                        })
-                    }
-                };
-                let _ = send.dispatch(res);
-                window.close();
-                let _ = done_tx.try_send(());
+        // --- Sygnały ---
+        let b = &browser;
+        b.nav_back.connect_clicked(with(b, |b, _| b.go_back()));
+        b.nav_forward
+            .connect_clicked(with(b, |b, _| b.go_forward()));
+        b.nav_up.connect_clicked(with(b, |b, _| b.go_up()));
+        edit_button.connect_clicked(with(b, |b, _| b.edit_path()));
+        b.new_folder
+            .connect_clicked(with(b, |b, button: &Button| b.create_folder(button)));
+        b.path_entry.connect_activate(with(b, |b, entry: &Entry| {
+            let raw = entry.text().trim().to_owned();
+            let path = if raw == "~" {
+                glib::home_dir()
+            } else if let Some(rest) = raw.strip_prefix("~/") {
+                glib::home_dir().join(rest)
+            } else {
+                PathBuf::from(raw)
+            };
+            if path.is_dir() {
+                b.path_stack.set_visible_child_name("crumbs");
+                b.go_dir(path);
+            } else {
+                entry.add_css_class("error");
             }
+        }));
+        b.path_entry
+            .connect_changed(|entry| entry.remove_css_class("error"));
+        for (key, _, button) in &b.columns {
+            let key = *key;
+            button.connect_clicked(with(b, move |b, _| b.sort_by(key)));
+        }
+        for (button, grid) in [(&b.view_buttons.0, false), (&b.view_buttons.1, true)] {
+            button.connect_toggled(with(b, move |b, button: &ToggleButton| {
+                if button.is_active() {
+                    b.set_view(|v| v.grid = grid);
+                    b.apply_view();
+                }
+            }));
+        }
+        b.hidden_button
+            .connect_toggled(with(b, |b, button: &ToggleButton| {
+                b.criteria.hidden.set(button.is_active());
+                b.set_view(|v| v.hidden = button.is_active());
+                b.filter.changed(FilterChange::Different);
+            }));
+        b.preview_button
+            .connect_toggled(with(b, |b, button: &ToggleButton| {
+                b.set_view(|v| v.preview = button.is_active());
+                b.apply_view();
+                b.update_state();
+            }));
+        b.search_entry
+            .connect_search_changed(with(b, |b, entry: &SearchEntry| {
+                *b.criteria.query.borrow_mut() = entry.text().to_lowercase();
+                b.filter.changed(FilterChange::Different);
+                b.update_state();
+            }));
+
+        b.list_view.connect_activate({
+            let run = with(b, |b, position: &u32| b.activate(*position));
+            move |_, position| run(&position)
         });
-
-        // Selection change updates Save entry & Accept sensitivity
-        {
-            let filename_entry = filename_entry.clone();
-            let sort_model = sort_model.clone();
-            let accept_btn = accept_btn.clone();
-            let is_save = self.save;
-            let is_dir = self.directory;
-            selection.connect_selection_changed(move |sel, _, _| {
-                let bitset = sel.selection();
-                if is_save {
-                    if let Some(entry) = &filename_entry
-                        && bitset.size() > 0
-                        && let Some(info) = sort_model
-                            .item(bitset.nth(0))
-                            .and_then(|o| o.downcast::<gio::FileInfo>().ok())
-                        && !info_is_dir(&info)
-                    {
-                        entry.set_text(&info.display_name());
-                    }
-                } else if !is_dir {
-                    let mut has_file = false;
-                    for i in 0..bitset.size() {
-                        if let Some(info) = sort_model
-                            .item(bitset.nth(i as u32))
-                            .and_then(|o| o.downcast::<gio::FileInfo>().ok())
-                            && !info_is_dir(&info)
-                        {
-                            has_file = true;
-                            break;
-                        }
-                    }
-                    accept_btn.set_sensitive(has_file);
-                }
-            });
-        }
-
-        if let Some(entry) = &filename_entry {
-            accept_btn.set_sensitive(!entry.text().trim().is_empty());
-            let accept_btn = accept_btn.clone();
-            entry.connect_changed(move |e| {
-                accept_btn.set_sensitive(!e.text().trim().is_empty());
-            });
-            let c = complete.clone();
-            entry.connect_activate(move |_| c(true));
-        } else if !self.directory {
-            accept_btn.set_sensitive(false);
-        }
-
-        // Double-click / Enter on list row
-        {
-            let sort_model = sort_model.clone();
-            let nav = navigate_to.clone();
-            let complete = complete.clone();
-            let filename_entry = filename_entry.clone();
-            let is_save = self.save;
-            list_view.connect_activate(move |_, pos| {
-                let Some(info) = sort_model
-                    .item(pos)
-                    .and_then(|o| o.downcast::<gio::FileInfo>().ok())
-                else {
-                    return;
-                };
-                if info_is_dir(&info) {
-                    if let Some(path) = info_file(&info).and_then(|f| f.path()) {
-                        nav(path, true);
-                    }
-                } else {
-                    if is_save && let Some(entry) = &filename_entry {
-                        entry.set_text(&info.display_name());
-                    }
-                    complete(true);
-                }
-            });
-        }
-
-        // Buttons & Window close
-        {
-            let c = complete.clone();
-            accept_btn.connect_clicked(move |_| c(true));
-        }
-        {
-            let c = complete.clone();
-            cancel_btn.connect_clicked(move |_| c(false));
-        }
-        {
-            let c = complete.clone();
-            window.connect_close_request(move |_| {
-                c(false);
-                glib::Propagation::Proceed
-            });
-        }
-
-        // Keyboard shortcuts
-        let key_ctrl = EventControllerKey::new();
-        {
-            let c = complete.clone();
-            let search_toggle = search_toggle.clone();
-            let search_entry = search_entry.clone();
-            let path_entry = path_entry.clone();
-            let path_stack = path_stack.clone();
-            let hidden_toggle = hidden_toggle.clone();
-            let current_dir = current_dir.clone();
-            let nav = navigate_to.clone();
-            key_ctrl.connect_key_pressed(move |_, key, _, mods| {
-                if key == gdk::Key::Escape {
-                    if path_stack.visible_child_name().as_deref() == Some("edit") {
-                        path_entry.set_text(&current_dir.borrow().display().to_string());
-                        path_stack.set_visible_child_name("crumbs");
-                        return glib::Propagation::Stop;
-                    }
-                    c(false);
-                    return glib::Propagation::Stop;
-                }
-                if mods.contains(gdk::ModifierType::CONTROL_MASK) && (key == gdk::Key::l || key == gdk::Key::L) {
-                    path_entry.set_text(&current_dir.borrow().display().to_string());
-                    path_stack.set_visible_child_name("edit");
-                    path_entry.grab_focus();
-                    path_entry.select_region(0, -1);
-                    return glib::Propagation::Stop;
-                }
-                if mods.contains(gdk::ModifierType::CONTROL_MASK) && key == gdk::Key::f {
-                    search_toggle.set_active(true);
-                    search_entry.grab_focus();
-                    return glib::Propagation::Stop;
-                }
-                if mods.contains(gdk::ModifierType::CONTROL_MASK) && key == gdk::Key::h {
-                    hidden_toggle.set_active(!hidden_toggle.is_active());
-                    return glib::Propagation::Stop;
-                }
-                if mods.contains(gdk::ModifierType::ALT_MASK)
-                    && key == gdk::Key::Up
-                    && let Some(parent) = current_dir.borrow().parent().map(PathBuf::from)
+        b.grid_view.connect_activate({
+            let run = with(b, |b, position: &u32| b.activate(*position));
+            move |_, position| run(&position)
+        });
+        b.selection.connect_selection_changed({
+            let run = with(b, |b, _: &SelectionModel| {
+                if let Some(entry) = &b.filename
+                    && let Some(info) = b.selected().first()
+                    && !is_dir(info)
                 {
-                    nav(parent, true);
-                    return glib::Propagation::Stop;
+                    entry.set_text(&info.display_name());
                 }
-                glib::Propagation::Proceed
+                b.update_state();
             });
+            move |selection, _, _| run(selection)
+        });
+        b.model.connect_items_changed({
+            let run = with(b, |b, _: &SortListModel| b.update_state());
+            move |model, _, _, _| run(model)
+        });
+        b.dir_list
+            .connect_loading_notify(with(b, |b, _| b.update_state()));
+        b.dir_list
+            .connect_error_notify(with(b, |b, _| b.update_state()));
+
+        let background = GestureClick::new();
+        background.set_button(3);
+        background.connect_pressed({
+            let run = with(b, |b, point: &(f64, f64)| b.folder_menu(point.0, point.1));
+            move |_, _, x, y| run(&(x, y))
+        });
+        b.content.add_controller(background);
+
+        if let Some(entry) = &b.filename {
+            entry.connect_changed(with(b, |b, _| b.update_state()));
+            entry.connect_activate(with(b, |b, _| b.accept_clicked()));
         }
-        window.add_controller(key_ctrl);
+        b.accept.connect_clicked(with(b, |b, _| b.accept_clicked()));
+        cancel.connect_clicked(with(b, |b, _| b.finish(None)));
+        window.connect_close_request({
+            let run = with(b, |b, _: &gtk4::Window| b.finish(None));
+            move |window| {
+                run(window);
+                glib::Propagation::Proceed
+            }
+        });
+
+        let keys = EventControllerKey::new();
+        keys.set_propagation_phase(PropagationPhase::Bubble);
+        keys.connect_key_pressed({
+            let slot = slot.clone();
+            move |_, key, _, mods| {
+                let browser = slot.borrow().upgrade();
+                browser.map_or(glib::Propagation::Proceed, |b| b.key(key, mods))
+            }
+        });
+        window.add_controller(keys);
+        // Zwykłe pisanie nad listą otwiera wyszukiwanie.
+        b.search_bar.set_key_capture_widget(Some(&window));
+
+        b.apply_view();
+        b.load();
 
         crate::gui::windowing::external_window::setup_window(
             &window,
             &self.parent_window,
             self.activation_token.as_deref(),
         );
-
         window.present();
-        if let Some(entry) = &filename_entry {
+        if let Some(entry) = &b.filename {
             entry.grab_focus();
+        } else if saved.grid {
+            b.grid_view.grab_focus();
+        } else {
+            b.list_view.grab_focus();
         }
-
-        // Keep sorter updated if needed
-        let _ = sorter.changed(SorterChange::Different);
 
         context.spawn_local(async move {
             tokio::select! {
@@ -1261,6 +1608,8 @@ impl FileChooserUi {
             if window.is_visible() {
                 window.close();
             }
+            thumbnails.cancel();
+            drop(browser);
             glib::timeout_future(Duration::from_secs(2)).await;
             window.destroy();
         });
@@ -1282,17 +1631,10 @@ fn map_filter(f: &Filter) -> FileFilter {
 fn add_recent(app_id: &str, uris: &[String]) {
     let manager = RecentManager::default();
     for uri in uris {
+        let (mime, _) = gio::content_type_guess(Some(uri.as_str()), None);
         manager.add_full(
             uri,
-            &RecentData::new(
-                None,
-                None,
-                "application/octet-stream",
-                app_id,
-                "false",
-                &[],
-                false,
-            ),
+            &RecentData::new(None, None, mime.as_str(), app_id, "false", &[], false),
         );
     }
 }
@@ -1337,7 +1679,7 @@ mod tests {
             elements: vec![FilterKind::Glob("*.txt".into())],
         };
         let (offered, selected) = effective_filters(Some(black_box(&[])), Some(&current));
-        assert_eq!(offered.as_ref(), &[current.clone()]);
+        assert_eq!(offered.as_ref(), std::slice::from_ref(&current));
         assert_eq!(selected, Some(0));
     }
 
@@ -1346,5 +1688,20 @@ mod tests {
         let (offered, selected) = effective_filters(None, None);
         assert!(offered.is_empty());
         assert_eq!(selected, None);
+    }
+
+    #[test]
+    fn crumbs_start_at_home_when_inside_it() {
+        let steps = crumb_steps(Path::new("/home/a/Obrazy/x"), Path::new("/home/a"));
+        let names: Vec<&str> = steps.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(names, ["Domowy", "Obrazy", "x"]);
+        assert_eq!(steps[1].1.as_deref(), Some(Path::new("/home/a/Obrazy")));
+    }
+
+    #[test]
+    fn crumbs_outside_home_start_at_the_computer() {
+        let steps = crumb_steps(Path::new("/usr/share"), Path::new("/home/a"));
+        assert_eq!(steps.len(), 3);
+        assert_eq!(steps[0].0, "Komputer");
     }
 }

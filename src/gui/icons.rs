@@ -33,6 +33,11 @@ pub enum Glyph {
     AppGrid,
     File,
     User,
+    Recent,
+    Drive,
+    Network,
+    Eject,
+    Plus,
 }
 
 /// Monochromatyczne ikony paska narzędzi i przycisków pomocniczych.
@@ -46,6 +51,9 @@ pub enum ToolbarIcon {
     FolderNew,
     Edit,
     Check,
+    Grid,
+    List,
+    Info,
 }
 
 fn hex(h: &str) -> (f64, f64, f64) {
@@ -304,6 +312,53 @@ fn draw_glyph(cr: &Context, glyph: Glyph) {
             cr.line_to(18.2, 8.2);
             let _ = cr.stroke();
         }
+        Glyph::Recent => {
+            cr.new_sub_path();
+            cr.arc(12.0, 12.0, 8.4, 0.0, std::f64::consts::TAU);
+            let _ = cr.stroke();
+            cr.move_to(12.0, 7.4);
+            cr.line_to(12.0, 12.0);
+            cr.line_to(15.2, 14.0);
+            let _ = cr.stroke();
+        }
+        Glyph::Drive => {
+            rounded_rect(cr, 3.4, 6.0, 17.2, 12.0, 3.0);
+            let _ = cr.stroke();
+            cr.move_to(3.4, 13.0);
+            cr.line_to(20.6, 13.0);
+            let _ = cr.stroke();
+            cr.new_sub_path();
+            cr.arc(16.8, 15.5, 0.9, 0.0, std::f64::consts::TAU);
+            let _ = cr.fill();
+        }
+        Glyph::Network => {
+            cr.new_sub_path();
+            cr.arc(12.0, 12.0, 8.4, 0.0, std::f64::consts::TAU);
+            let _ = cr.stroke();
+            cr.move_to(3.6, 12.0);
+            cr.line_to(20.4, 12.0);
+            cr.move_to(12.0, 3.6);
+            cr.curve_to(6.8, 8.6, 6.8, 15.4, 12.0, 20.4);
+            cr.curve_to(17.2, 15.4, 17.2, 8.6, 12.0, 3.6);
+            let _ = cr.stroke();
+        }
+        Glyph::Eject => {
+            cr.move_to(12.0, 5.0);
+            cr.line_to(19.0, 13.5);
+            cr.line_to(5.0, 13.5);
+            cr.close_path();
+            let _ = cr.stroke();
+            cr.move_to(5.0, 18.5);
+            cr.line_to(19.0, 18.5);
+            let _ = cr.stroke();
+        }
+        Glyph::Plus => {
+            cr.move_to(12.0, 5.5);
+            cr.line_to(12.0, 18.5);
+            cr.move_to(5.5, 12.0);
+            cr.line_to(18.5, 12.0);
+            let _ = cr.stroke();
+        }
         Glyph::User => {
             cr.new_sub_path();
             cr.arc(12.0, 8.4, 3.6, 0.0, std::f64::consts::TAU);
@@ -382,6 +437,29 @@ fn draw_toolbar_icon(cr: &Context, icon: ToolbarIcon) {
             let _ = cr.stroke();
             cr.move_to(13.0, 8.0);
             cr.line_to(16.0, 11.0);
+            let _ = cr.stroke();
+        }
+        ToolbarIcon::Grid => {
+            for (x, y) in [(4.0, 4.0), (13.4, 4.0), (4.0, 13.4), (13.4, 13.4)] {
+                rounded_rect(cr, x, y, 6.6, 6.6, 1.8);
+                let _ = cr.stroke();
+            }
+        }
+        ToolbarIcon::List => {
+            for y in [6.0, 12.0, 18.0] {
+                cr.move_to(9.0, y);
+                cr.line_to(20.0, y);
+                let _ = cr.stroke();
+                cr.new_sub_path();
+                cr.arc(4.6, y, 1.2, 0.0, std::f64::consts::TAU);
+                let _ = cr.fill();
+            }
+        }
+        ToolbarIcon::Info => {
+            rounded_rect(cr, 3.5, 4.5, 17.0, 15.0, 2.8);
+            let _ = cr.stroke();
+            cr.move_to(14.5, 4.5);
+            cr.line_to(14.5, 19.5);
             let _ = cr.stroke();
         }
         ToolbarIcon::Check => {

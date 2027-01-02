@@ -153,6 +153,11 @@ pub fn is_light_theme() -> bool {
     read_crystal_theme_config().is_light
 }
 
+/// Kolor akcentu wybrany w Ustawieniach.
+pub fn accent_hex() -> String {
+    read_crystal_theme_config().accent_hex
+}
+
 fn hex_to_rgb(hex: &str) -> (u8, u8, u8) {
     let h = hex.trim_start_matches('#');
     if h.len() == 6
@@ -562,9 +567,11 @@ window.cl-window checkbutton check,
 window.cl-window checkbutton radio {{
     background: {entry_bg};
     border: 1px solid {line_hi};
-    border-radius: 6px;
-    min-width: 18px;
-    min-height: 18px;
+    border-radius: 5px;
+    min-width: 14px;
+    min-height: 14px;
+    padding: 1px;
+    margin-right: 6px;
 }}
 window.cl-window checkbutton radio {{
     border-radius: 999px;
@@ -576,28 +583,168 @@ window.cl-window checkbutton:checked radio {{
     color: #ffffff;
 }}
 
-/* Panel boczny FileChooser (1:1 z calcite::Sidebar) */
-window.cl-window list.navigation-sidebar {{
-    background: transparent;
-    padding: 0;
+/* Panel boczny FileChooser: ikony kreską, bez kafelków */
+window.cl-window .fc-caps {{
+    font-size: 11px;
+    font-weight: 700;
+    color: {dim};
+    padding: 12px 10px 4px 10px;
 }}
-window.cl-window list.navigation-sidebar > row {{
-    min-height: 36px;
-    padding: 4px 8px;
-    margin: 1px 0;
-    border-radius: 10px;
+window.cl-window .fc-place-row {{
+    border-radius: 8px;
+}}
+window.cl-window .fc-place-row:hover {{
+    background: {hover};
+}}
+window.cl-window .fc-place-row.active {{
+    background: {selected};
+}}
+window.cl-window .fc-place-row.unmounted {{
+    opacity: 0.55;
+}}
+window.cl-window button.fc-place,
+window.cl-window button.fc-eject {{
+    min-height: 30px;
+    padding: 0 10px;
     border: none;
+    border-radius: 8px;
     background: transparent;
+    box-shadow: none;
     color: {fg};
     font-weight: 500;
 }}
-window.cl-window list.navigation-sidebar > row:hover {{
-    background: {hover};
+window.cl-window .fc-place-row.active button.fc-place {{
+    font-weight: 600;
 }}
-window.cl-window list.navigation-sidebar > row:selected {{
-    background: {selected};
+window.cl-window .fc-place-row.with-usage button.fc-place {{
+    padding: 4px 10px 1px 10px;
+}}
+window.cl-window button.fc-eject {{
+    min-width: 26px;
+    min-height: 26px;
+    padding: 0;
+    margin-right: 3px;
+}}
+window.cl-window button.fc-eject:hover {{
+    background: {fill};
+}}
+window.cl-window levelbar.fc-usage trough {{
+    min-height: 3px;
+    padding: 0;
+    border: none;
+    border-radius: 999px;
+    background: {fill};
+}}
+window.cl-window levelbar.fc-usage block {{
+    min-height: 3px;
+    border: none;
+    border-radius: 999px;
+}}
+window.cl-window levelbar.fc-usage block.filled {{
+    background: {accent};
+}}
+window.cl-window levelbar.fc-usage block.empty {{
+    background: transparent;
+}}
+
+/* Okruszki ścieżki */
+window.cl-window .fc-crumbs {{
+    background: {hover};
+    border-radius: 10px;
+    padding: 2px 4px;
+}}
+window.cl-window button.fc-crumb {{
+    min-height: 28px;
+    min-width: 0;
+    padding: 0 6px;
+    border: none;
+    border-radius: 7px;
+    background: transparent;
+    box-shadow: none;
+    color: {dim};
+    font-size: 12.5px;
+    font-weight: 500;
+}}
+window.cl-window button.fc-crumb:hover {{
+    background: {fill};
+    color: {fg};
+}}
+window.cl-window button.fc-crumb.current {{
     color: {fg};
     font-weight: 600;
+}}
+
+/* Nagłówki kolumn */
+window.cl-window .fc-columns {{
+    border-bottom: 1px solid {line};
+    padding: 0 24px 2px 24px;
+}}
+window.cl-window button.fc-column {{
+    min-height: 24px;
+    min-width: 0;
+    padding: 0 6px;
+    border: none;
+    border-radius: 6px;
+    background: transparent;
+    box-shadow: none;
+    color: {dim};
+    font-size: 11px;
+    font-weight: 700;
+}}
+window.cl-window button.fc-column:hover {{
+    background: {hover};
+}}
+window.cl-window button.fc-column.current {{
+    color: {fg};
+}}
+
+/* Siatka */
+window.cl-window gridview.fc-grid {{
+    background: transparent;
+    padding: 10px 12px;
+}}
+window.cl-window gridview.fc-grid > child {{
+    border-radius: 12px;
+    padding: 10px 4px;
+    margin: 2px;
+}}
+window.cl-window gridview.fc-grid > child:hover {{
+    background: {hover};
+}}
+window.cl-window gridview.fc-grid > child:selected {{
+    background: {soft};
+}}
+window.cl-window .fc-grid-name {{
+    font-size: 12px;
+    color: {fg};
+}}
+
+/* Podgląd, pasek stanu i menu */
+window.cl-window .fc-preview {{
+    border-left: 1px solid {line};
+    padding: 18px 14px;
+}}
+window.cl-window .fc-status {{
+    font-size: 11px;
+    color: {dim};
+    padding: 4px 20px 6px 20px;
+}}
+window.cl-window .fc-empty {{
+    color: {dim};
+}}
+window.cl-window button.fc-menu-item {{
+    min-height: 30px;
+    padding: 0 12px;
+    border: none;
+    border-radius: 8px;
+    background: transparent;
+    box-shadow: none;
+    color: {fg};
+    font-weight: 500;
+}}
+window.cl-window button.fc-menu-item:hover {{
+    background: {accent};
+    color: #ffffff;
 }}
 
 /* Lista plików FileChooser */
@@ -631,22 +778,7 @@ window.cl-window listview.finder-file-list > row:selected .finder-file-meta {{
     color: {sel_muted};
 }}
 
-/* Klikalny pasek ścieżki */
-window.cl-window button.cl-path-btn {{
-    min-height: 32px;
-    padding: 0 12px;
-    border-radius: 10px;
-    border: 1px solid {line};
-    background: {hover};
-    color: {dim};
-    font-size: 12.5px;
-    font-weight: 500;
-    box-shadow: none;
-}}
-window.cl-window button.cl-path-btn:hover {{
-    background: {fill};
-    color: {fg};
-}}
+/* Pole ścieżki */
 window.cl-window entry.finder-path-entry {{
     min-height: 32px;
     border-radius: 10px;

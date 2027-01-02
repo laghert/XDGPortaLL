@@ -99,4 +99,8 @@
 
 pub mod dbus;
 pub mod gui;
+mod disks;
+mod sidebar;
+mod state;
 pub mod thumbnailer;
+mod view;
